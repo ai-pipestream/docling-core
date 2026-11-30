@@ -1,0 +1,116 @@
+# Docling core upstream sync receipt, 2026-11-30
+
+Fork: ai-pipestream/docling-core
+Branch: sync/upstream-2026-11-30
+Host: krick, fresh clone in ~/grok-work/sync-1130/docling-core
+Base: fork main be06464f83e4570e1e39f0c5a4cb21c6aa4ff320
+Upstream merged (fetched, not pushed): docling-project/docling-core main
+  3638cd78043fb0f55c9f899de57695bc23add283 (latest at start, 2026-11-30)
+Merge-base before this sync: 5b767924cced614163e893d87612f4f674fc99d6 (v2.108.0)
+rev-list before: 22 behind, 57 ahead
+Merge commit: 66f6bf4 (parents be06464 3638cd7)
+Test commit: 3858acd (tests/test_proto_table_cell_offsets.py)
+Author/committer: Kristian Rickert <krickert@gmail.com>
+Package version: 2.108.0 (upstream has no new release)
+Python 3.13.13, uv 0.11.16, protobuf 7.36.2, grpcio-tools 1.86.0
+Tickets: ai-pipestream/gRParse#507 (epic #326)
+
+Merge strategy: ort, no rebase, no force-push. One conflict, uv.lock.
+pyproject.toml auto-merged: fork protobuf>=4.25.0 and grpcio-tools>=1.80.0
+kept, upstream markdown-it-py>=3.0 dev dependency taken. uv.lock: upstream
+file taken, then `uv lock`; delta vs upstream lock is grpcio 1.86.0,
+grpcio-tools 1.86.0 and protobuf 7.36.2 only.
+
+## Upstream commits merged (be06464..3638cd7, oldest first)
+
+f347b36 fix(doclang): keep pages without content aligned with their page images (#993)
+d8bcd60 fix(markdown): hang a sub-list that no item precedes on an empty list item (#883)
+c86bec5 fix(serializer): forward per-call parameter patches across serializers (#1004)
+16d749e fix(serializer): preserve code language in Markdown and HTML (#1039)
+0f9518a fix(html): stop key-value graph rendering at a to_child cycle (#923)
+68084d4 fix(webvtt): sort cues by start time instead of rejecting the file (#1066)
+e8bf2bb fix(dclq): align XML size handling with docling-core and ship py.typed (#1071)
+625d05a fix(doc): make delete_items linear in the number of items (#1072)
+4fc7083 fix(html): render multi-line table cell text with <br> (#1063)
+cb4c09d fix: preserve rich headings in exports and chunk metadata (#933)
+7ae50c5 fix(doc): reject negative and inverted table cell offsets (#887)
+cd06e74 docs: fix broken links to docling examples (#1082)
+ede3b17 fix(doclang): load a DocLang archive without writing next to it (#1080)
+1d55d90 fix(markdown): indent the block children of a list item to its content column (#830)
+e2027e9 fix: silence expected test warnings and avoid pandas dtype deprecation (#1086)
+5dabd82 fix(webvtt): keep the line break after a span end tag (#1029)
+0599deb fix(webvtt): keep the line break after a span start tag (#1088)
+30bb334 fix: name a DataFrame column once for a header cell that spans header rows (#1050)
+398b874 fix(doclang): don't leak the page-break sentinel when add_page_break is off (#884)
+76afe17 fix(webvtt): follow the empty-line rule and skip the metadata header (#1031)
+d04c764 perf: avoid discarded empty cells when building table grids (#1090)
+3638cd7 fix(doclang): keep <rtl> on escaped text, captions and table cells (#1087)
+
+## Proto
+
+No document field or enum change upstream. proto/ai/docling/core/v1 is
+unchanged. `uv run --no-sync python scripts/gen_proto.py` with
+grpcio-tools 1.86.0: generated docling_document_pb2 byte-identical (git
+status clean). test_descriptor_inventory_is_pinned passed (inventory
+unchanged).
+
+TableCell offsets (#887): the four offsets stay int32 on the wire. A
+uint32 switch would change the wire type. Upstream now has Field(ge=0) on
+each offset and a validator that rejects end < start.
+
+New tests, tests/test_proto_table_cell_offsets.py (17 tests, protobuf only):
+- the four offset fields are TYPE_INT32 in the descriptor
+- a negative value on each offset, plain TableCell and RichTableCell (ref
+  set), survives SerializeToString/FromString unchanged and
+  proto_to_docling_document raises ValidationError naming the field (8)
+- an inverted row and column range survives the wire and is rejected with
+  ValidationError naming end_<axis>_offset_idx, plain and rich (4)
+- equal start and end offsets round-trip proto -> pydantic -> proto (2)
+- INT32_MAX end offsets round-trip (1)
+- setting INT32_MAX + 1 on the proto field raises ValueError (1)
+
+Proof the tests cover the new behavior: on the pre-merge tree be06464 the
+same file gives 12 failed, 5 passed (the 8 negative and 4 inverted cases
+are accepted by the old model). On 3858acd: 17 passed.
+
+Export goldens: upstream refreshed its own goldens in the merged commits
+(tests/data/chunker, tests/data/doc and others). No fork-only golden
+changed; the full suite passes without a refresh.
+
+## Tests
+
+All commands with HF_TOKEN unset and CUDA_VISIBLE_DEVICES empty.
+
+Baseline on merge commit 66f6bf4 (before the test commit):
+
+  .venv/bin/python -m pytest -q -p no:cacheprovider tests
+  1989 passed, 13 skipped, 53 xfailed in 74.45s, rc 0
+
+On 3858acd:
+
+  uv run --no-sync pytest -q -p no:cacheprovider tests
+  2008 passed, 13 skipped, 53 xfailed in 53.58s, rc 0, 0 failed
+
+  uv run --no-sync pytest -q -p no:cacheprovider packages/dclq/tests
+  13 passed in 3.42s, rc 0
+
+  uv run --no-sync pytest -rs -q -p no:cacheprovider \
+    tests/test_proto_conversion.py tests/test_proto_table_cell_offsets.py
+  106 passed, 1 skipped in 1.24s, rc 0
+  skip: test_descriptor_is_identical_to_the_wire_schema
+    (DOCLING_WIRE_SCHEMA_PROTO unset, same as earlier receipts)
+
+  uv run --no-sync prek run --all-files
+  rc 0 (ruff check, ruff format, compat projector coverage, ty, docs,
+  uv-lock, file hygiene hooks all passed)
+
+Delta 1989 -> 2008 is 19 passed tests: 17 from the new file and 2 from
+tests/test_hierarchy.py::test_hierarchize_all_docs, which parametrizes over
+tests/data/doc/*.json. An earlier run in this checkout wrote the git-ignored
+constructed_doc.embedded.json and one more JSON there, so this checkout
+collects json_file49 and json_file50; the fresh baseline worktree does not.
+Checked with `pytest --co` on both trees (2055 vs 2074 ids; the only ids
+outside the new file are those two). Neither run had a failure.
+
+The 53 xfailed are the upstream doclang track round-trip cases in
+tests/test_doclang_track_roundtrip.py, unchanged since 2026-11-23.
