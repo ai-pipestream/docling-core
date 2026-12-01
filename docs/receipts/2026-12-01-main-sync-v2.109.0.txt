@@ -1,0 +1,57 @@
+# Docling core upstream sync receipt, 2026-12-01
+
+Fork: ai-pipestream/docling-core
+Branch: sync/upstream-2026-12-01
+Host: krick (/work/worktrees/docling-core-sync-2026-12-01)
+Base: fork main 35c1d402437483504412aadcd76ba8ca7bb57787
+Upstream merged (fetched, not pushed): docling-project/docling-core main
+  b33fc1ff4fed61061c09c2fd84e9b6e304d363d3 (v2.109.0)
+Merge-base before this sync: 3638cd78043fb0f55c9f899de57695bc23add283
+Merge commit: 9acd2114a11f4064379a3cf502d0874f60bb665f (parents 35c1d40 b33fc1f)
+Author/committer: Kristian Rickert <krickert@gmail.com>
+Package version: 2.109.0
+Python 3.13.13, protobuf 7.36.2, grpcio-tools 1.86.0
+
+Merge strategy: ort, no rebase, no force-push. Zero conflicts.
+`uv lock` and `uv sync --all-extras --dev` resolved cleanly with no lock
+drift after the merge.
+
+## Upstream commits merged (3638cd7..b33fc1f, oldest first)
+
+8bcdbca feat(chunker): load tokenizers from an artifacts path (#1089)
+fa6aa26 fix(azure): empty the accumulator at the start of each document pass (#1044)
+5a646d1 fix(chunker): leave room for special tokens in auto-detected `max_tokens` (#1084)
+c1dcb54 fix(chunker): import huggingface_hub only when it is needed (#1040)
+81b82c8 fix(doclang): keep empty headings when deserializing DocLang (#1092)
+41d37fc fix(webvtt): keep cues with misnested end tags (#1079)
+b33fc1f chore: bump version to 2.109.0 [skip ci]
+
+## Proto
+
+No document field or enum change upstream. proto/ai/docling/core/v1 is
+unchanged. `uv run --no-sync python scripts/gen_proto.py`: generated
+docling_document_pb2 byte-identical (git status clean).
+
+## Tests
+
+All commands run with HF_TOKEN unset, CUDA_VISIBLE_DEVICES empty,
+HIP_VISIBLE_DEVICES empty, on 9acd211.
+
+  env -u HF_TOKEN CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= \
+    uv run --no-sync pytest -rs -q -p no:cacheprovider \
+    tests/test_proto_conversion.py tests/test_proto_table_cell_offsets.py
+  106 passed, 1 skipped in 2.92s, rc 0
+  skip: test_descriptor_is_identical_to_the_wire_schema
+    (DOCLING_WIRE_SCHEMA_PROTO is unset)
+
+  env -u HF_TOKEN CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= \
+    uv run --no-sync pytest -q -p no:cacheprovider --maxfail=0 tests
+  2042 passed, 13 skipped, 53 xfailed in 96.72s, rc 0
+
+  env -u HF_TOKEN CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= \
+    uv run --no-sync pytest -q -p no:cacheprovider --maxfail=0 packages/dclq/tests
+  13 passed in 4.13s, rc 0
+
+  env -u HF_TOKEN CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= \
+    uv run --no-sync prek run --all-files
+  rc 0 (all hooks passed)
