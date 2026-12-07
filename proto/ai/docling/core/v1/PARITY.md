@@ -231,6 +231,25 @@ Schema 1.12.0 (docling-core v2.108.0) adds mapped fields, not extensions:
 An empty `tracks` list is omitted from `export_to_dict()` and stays an empty
 repeated field on the wire.
 
+## Schema 1.13.0
+
+Schema 1.13.0 (docling-core v2.110.0, upstream #1125) makes the
+`TrackSource` times optional. A cue without timing has neither a start nor an
+end time, and a source with only one of them is invalid.
+
+- `TrackSource.start_time` (1) and `end_time` (2) change from `double` to
+  `optional double`. Same tags, same wire type. The only descriptor change is
+  proto3 presence on those two fields.
+- `_to_track_source` leaves a time unset when the Pydantic value is None.
+  `_from_track_source` returns None for an unset time. An unset time is None,
+  not 0. A set 0 is an instant at the origin.
+- A wire `TrackSource` with exactly one time set is rejected by the Pydantic
+  validator when converted back.
+- Tests: `test_untimed_track_source_round_trips_as_unset_not_zero`,
+  `test_track_source_with_one_time_is_rejected`,
+  `test_wire_track_source_with_one_time_is_rejected` in
+  `tests/test_proto_conversion.py`.
+
 ## Enforcement
 
 - Conversion logic: `docling_core/utils/conversion.py` — both directions:

@@ -5,6 +5,7 @@ from pydantic import AnyUrl, ValidationError
 
 from docling_core.proto import docling_document_to_proto, proto_to_docling_document
 from docling_core.proto.gen.ai.docling.core.v1 import docling_document_pb2 as pb2
+from docling_core.transforms.deserializer.doclang import DocLangDocDeserializer
 from docling_core.types.doc import (
     DocItemLabel,
     DoclingDocument,
@@ -2476,9 +2477,9 @@ def _track_document() -> DoclingDocument:
 
 def test_track_document_round_trips_typed_media():
     doc = _track_document()
-    assert doc.version == CURRENT_VERSION == "1.12.0"
+    assert doc.version == CURRENT_VERSION == "1.13.0"
     proto = docling_document_to_proto(doc)
-    assert proto.version == "1.12.0"
+    assert proto.version == "1.13.0"
     assert len(proto.tracks) == 3
 
     audio = proto.tracks[0]
@@ -2515,7 +2516,7 @@ def test_track_document_round_trips_typed_media():
     assert both.video.WhichOneof("uri") == "url"
 
     roundtripped = _assert_round_trip(doc)
-    assert roundtripped.version == "1.12.0"
+    assert roundtripped.version == "1.13.0"
     assert [type(item) for item in roundtripped.tracks] == [TrackItem, TrackItem, TrackItem]
     audio_ref = roundtripped.tracks[0].audio
     video_ref = roundtripped.tracks[1].video
@@ -2565,7 +2566,7 @@ def test_empty_tracks_are_omitted():
     doc = DoclingDocument(name="no-tracks")
     assert doc.tracks == []
     proto = docling_document_to_proto(doc)
-    assert proto.version == "1.12.0"
+    assert proto.version == "1.13.0"
     assert len(proto.tracks) == 0
     roundtripped = _assert_round_trip(doc)
     assert roundtripped.tracks == []
@@ -2635,3 +2636,124 @@ def test_media_ref_rejects_unknown_mimetype_and_kind():
     )
     with pytest.raises(ValueError, match="Not a video media type"):
         conversion._from_track_item(audio_as_video)
+
+
+# Schema 1.13.0 (docling-core v2.110.0, upstream #1125): TrackSource times are
+# optional. A cue without timing has neither a start nor an end time. On the
+# wire both doubles are presence-tracked, so an unset time is None, not 0.0.
+
+
+def _untimed_track_document() -> DoclingDocument:
+    doc = DoclingDocument(name="untimed-track")
+    track = doc.add_track()
+    doc.add_text(
+        label=DocItemLabel.TEXT,
+        text="untimed turn",
+        parent=track,
+        source=TrackSource(start_time=None, end_time=None, voice="user"),
+    )
+    doc.add_text(
+        label=DocItemLabel.TEXT,
+        text="timed turn",
+        parent=track,
+        source=TrackSource(start_time=0.0, end_time=0.0, voice="assistant"),
+    )
+    return doc
+
+
+def test_untimed_track_source_round_trips_as_unset_not_zero():
+    doc = _untimed_track_document()
+    assert doc.version == CURRENT_VERSION == "1.13.0"
+
+    proto = docling_document_to_proto(doc)
+    untimed = proto.texts[0].text.base.source[0].track
+    timed = proto.texts[1].text.base.source[0].track
+
+    assert not untimed.HasField("start_time")
+    assert not untimed.HasField("end_time")
+    assert untimed.voice == "user"
+    # An instant at the origin is set, and stays distinguishable from unset.
+    assert timed.HasField("start_time")
+    assert timed.HasField("end_time")
+    assert timed.start_time == 0.0
+    assert timed.end_time == 0.0
+
+    wire = pb2.DoclingDocument()
+    wire.ParseFromString(proto.SerializeToString())
+    wire_untimed = wire.texts[0].text.base.source[0].track
+    assert not wire_untimed.HasField("start_time")
+    assert not wire_untimed.HasField("end_time")
+
+    roundtripped = _assert_round_trip(doc)
+    rt_untimed = roundtripped.texts[0].source[0]
+    rt_timed = roundtripped.texts[1].source[0]
+    assert isinstance(rt_untimed, TrackSource)
+    assert rt_untimed.start_time is None
+    assert rt_untimed.end_time is None
+    assert rt_timed.start_time == 0.0
+    assert rt_timed.end_time == 0.0
+
+
+@pytest.mark.parametrize(
+    ("start_time", "end_time"),
+    [(1.0, None), (None, 1.0)],
+)
+def test_track_source_with_one_time_is_rejected(start_time, end_time):
+    with pytest.raises(ValidationError, match="both a start and an end time, or neither"):
+        TrackSource(start_time=start_time, end_time=end_time)
+
+
+def test_wire_track_source_with_one_time_is_rejected():
+    msg = pb2.TrackSource(start_time=1.0)
+    with pytest.raises(ValidationError, match="both a start and an end time, or neither"):
+        conversion._from_track_source(msg)
+    msg = pb2.TrackSource(end_time=1.0)
+    with pytest.raises(ValidationError, match="both a start and an end time, or neither"):
+        conversion._from_track_source(msg)
+
+
+# Upstream #1116: a rich DocLang table cell keeps its header flags. Prove the
+# flags also survive the protobuf encode/decode and the conversion back.
+
+
+@pytest.mark.parametrize(
+    ("token", "column_header", "row_header", "row_section"),
+    [
+        ("ched", True, False, False),
+        ("rhed", False, True, False),
+        ("srow", False, False, True),
+        ("corn", True, True, False),
+    ],
+)
+def test_rich_table_cell_header_flags_survive_proto(
+    token: str, column_header: bool, row_header: bool, row_section: bool
+) -> None:
+
+    dt = f"""<doclang version="0.11">
+  <table>
+    <{token}/>
+    <formula>E_T</formula>
+    <nl/>
+  </table>
+</doclang>"""
+    doc = DocLangDocDeserializer().deserialize_str(dt)
+
+    proto = docling_document_to_proto(doc)
+    wire = pb2.DoclingDocument()
+    wire.ParseFromString(proto.SerializeToString())
+    cell_msg = wire.tables[0].data.grid[0].cells[0]
+    assert cell_msg.HasField("ref")
+    assert (cell_msg.column_header, cell_msg.row_header, cell_msg.row_section) == (
+        column_header,
+        row_header,
+        row_section,
+    )
+
+    roundtripped = proto_to_docling_document(wire)
+    cell = roundtripped.tables[0].data.grid[0][0]
+    assert isinstance(cell, RichTableCell)
+    assert (cell.column_header, cell.row_header, cell.row_section) == (
+        column_header,
+        row_header,
+        row_section,
+    )

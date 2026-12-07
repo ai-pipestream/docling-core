@@ -266,11 +266,15 @@ message FineRef {
 // redundant `kind` string field here.
 //
 // Schema 1.12.0 allows an instant: end_time equal to start_time. An earlier
-// end_time is rejected by the model. Both doubles are always written,
-// including 0, so an instant at the origin round-trips.
+// end_time is rejected by the model.
+//
+// Schema 1.13.0 (docling-core v2.110.0) makes both times optional: a cue
+// without timing has neither a start nor an end time, and a source with only
+// one of them is invalid. Both fields are presence-tracked. An unset time is
+// None, not 0. A set 0 is an instant at the origin and round-trips as 0.
 message TrackSource {
-  double start_time = 1;
-  double end_time = 2;
+  optional double start_time = 1;
+  optional double end_time = 2;
   optional string identifier = 3;
   optional string voice = 4;
 }
