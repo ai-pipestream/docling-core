@@ -1,0 +1,89 @@
+Docling core upstream sync receipt, 2026-12-07 (America/New_York)
+
+Fork: ai-pipestream/docling-core
+Branch: sync/upstream-2026-12-07
+Host: krick, worktree ~/grok-work/sync-1207/docling-core
+Base: fork main 4ee71e34d05b0c45e2f029b0b17bbe731271d65e
+Upstream merged (fetched, not pushed to docling-project):
+  docling-project/docling-core main 91e7acf44d5e68238a597e79b264ddd39ff3f629 (v2.110.0)
+Merge commit: 76ed5f30e7513b48835134e5b48945f6baaab547 (parents 4ee71e3 91e7acf)
+Proto commit: ee534e14851ca90809392f19c958dcad0b736c64
+Author/committer: Kristian Rickert <krickert@gmail.com>
+Package version: 2.110.0
+Schema CURRENT_VERSION: 1.13.0
+Python 3.13.13 (uv-managed), protobuf 7.36.2, uv 0.11.16
+
+Merge strategy: ort, no rebase, no force-push. One conflict, uv.lock: kept the
+fork grpcio-tools>=1.80.0 dev dependency and took upstream doclang>=0.11.0,<0.12.
+`uv lock --check`: resolved cleanly.
+
+## Upstream commits merged (4ee71e3..91e7acf, oldest first)
+
+24ee022 fix(doclang): keep header flags on rich table cells when deserializing DocLang (#1116)
+120f333 feat: adopt DocLang 0.11 tracks with optional times and rich turns (#1125)
+91e7acf chore: bump version to 2.110.0 [skip ci]
+
+The 2026-12-07 parity report listed only 24ee022. 120f333 and 91e7acf landed
+on upstream main later the same day (v2.110.0 tag).
+
+## Proto (schema 1.13.0)
+
+Upstream #1125 makes Pydantic TrackSource.start_time and end_time
+`float | None`: a cue without timing has neither, and one without the other is
+invalid.
+
+- TrackSource.start_time (1) and end_time (2): `double` -> `optional double`.
+  Same tags, same wire type. Descriptor comparison of the generated pb2, old
+  fork main vs this branch, ignoring source_code_info: the only difference is
+  proto3 presence on these two fields (plus the synthetic oneof index shift of
+  identifier and voice).
+- conversion._to_track_source leaves a time unset when the value is None.
+- conversion._from_track_source returns None for an unset time. Unset is None,
+  not 0. A set 0 is an instant at the origin.
+- proto/ai/docling/core/v1/PARITY.md: new "Schema 1.13.0" section.
+
+## Tests added
+
+tests/test_proto_conversion.py:
+- test_untimed_track_source_round_trips_as_unset_not_zero
+- test_track_source_with_one_time_is_rejected[1.0-None]
+- test_track_source_with_one_time_is_rejected[None-1.0]
+- test_wire_track_source_with_one_time_is_rejected
+- test_rich_table_cell_header_flags_survive_proto[ched|rhed|srow|corn]
+  (DocLang deserialize, protobuf encode/decode, convert back to RichTableCell)
+Upstream's own test_rich_table_cell_keeps_header_flags (ched, rhed, srow, corn)
+arrives with 24ee022.
+tests/test_proto_conversion.py track tests updated from "1.12.0" to "1.13.0".
+
+## Failures found and fixed
+
+1. First environment run: 16 collection errors, `No module named 'tree_sitter'`
+   (and huggingface_hub). Fixed by `uv sync --all-extras --dev`.
+2. After the merge, tests 2 failures:
+   test_track_document_round_trips_typed_media and test_empty_tracks_are_omitted
+   asserted doc.version == "1.12.0"; upstream bumped CURRENT_VERSION to 1.13.0.
+   Fixed by updating the assertions to 1.13.0.
+
+## Results on ee534e1
+
+All commands: HF_TOKEN unset, CUDA_VISIBLE_DEVICES empty, HIP_VISIBLE_DEVICES empty.
+
+  uv run --no-sync pytest -rs -q -p no:cacheprovider --maxfail=0 tests
+  2116 passed, 13 skipped, 67 xfailed in 41.87s, rc 0
+
+  uv run --no-sync pytest -q -p no:cacheprovider --maxfail=0 packages/dclq/tests
+  13 passed, rc 0
+
+  uv run --no-sync pytest -q -p no:cacheprovider tests/test_proto_conversion.py
+  97 passed, 1 skipped, rc 0
+
+  uv run --no-sync pytest -q -p no:cacheprovider tests/test_deserializer_doclang.py -k rich_table_cell_keeps_header_flags
+  4 passed, rc 0
+
+  uv run --no-sync prek run --all-files
+  rc 0 (all hooks passed)
+
+Skips in tests (13): 6 tests/test_hierarchy.py ("Invalid doc ..."),
+6 tests/test_inline_whitespace_contract.py ("kept in <content>"),
+1 tests/test_proto_conversion.py (test_descriptor_is_identical_to_the_wire_schema,
+DOCLING_WIRE_SCHEMA_PROTO unset).
