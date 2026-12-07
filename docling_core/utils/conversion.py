@@ -594,7 +594,13 @@ def _to_track_source(source: TrackSource) -> pb2.TrackSource:
     # `source.kind` is the Pydantic discriminator (Literal["track"]).
     # On the wire, the SourceType oneof tag selects the variant — no need
     # to also serialize the discriminator string.
-    msg = pb2.TrackSource(start_time=source.start_time, end_time=source.end_time)
+    # Schema 1.13.0: an untimed cue has neither time. Leave both wire fields
+    # unset for it, so None stays None and is not written as 0.
+    msg = pb2.TrackSource()
+    if source.start_time is not None:
+        msg.start_time = source.start_time
+    if source.end_time is not None:
+        msg.end_time = source.end_time
     if source.identifier is not None:
         msg.identifier = source.identifier
     if source.voice is not None:
@@ -1731,8 +1737,8 @@ def _from_track_source(msg: pb2.TrackSource) -> TrackSource:
     # `kind="track"` is supplied by the Pydantic model default; on the wire
     # the SourceType oneof tag carried that information.
     kwargs: dict[str, Any] = {
-        "start_time": msg.start_time,
-        "end_time": msg.end_time,
+        "start_time": msg.start_time if msg.HasField("start_time") else None,
+        "end_time": msg.end_time if msg.HasField("end_time") else None,
     }
     if msg.HasField("identifier"):
         kwargs["identifier"] = msg.identifier
