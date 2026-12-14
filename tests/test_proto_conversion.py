@@ -2757,3 +2757,40 @@ def test_rich_table_cell_header_flags_survive_proto(
         row_header,
         row_section,
     )
+
+
+# Upstream #1127: a track turn that mixes text and semantic elements reads as one cue per
+# element, each carrying the source of the turn. Every cue and its typed TrackSource must
+# survive protobuf encode, wire bytes, and decode.
+@pytest.mark.parametrize(
+    "dclg",
+    [
+        "<doclang><track><bdiv/><seconds value='1'/><seconds value='4'/><voice>Ann</voice>"
+        "See this <picture/><table><fcel/>a<nl/></table><list><ldiv/>one</list></track></doclang>",
+        "<doclang><track><bdiv/><seconds value='1'/><seconds value='9'/><voice>Ann</voice>"
+        "<text>See:</text><formula>E = mc^2</formula><code>print(1)</code><list><ldiv/>a<ldiv/>b</list>"
+        "<voice>Bob</voice>Right.</track></doclang>",
+        "<doclang><track><bdiv/><picture/>then <list><ldiv/>a</list>and text</track></doclang>",
+    ],
+    ids=["text-then-elements", "elements-then-turn", "untimed-element-first"],
+)
+def test_mixed_track_turn_cues_survive_proto(dclg: str):
+    doc = DocLangDocDeserializer().deserialize_str(dclg)
+    items = [*doc.texts, *doc.pictures, *doc.tables]
+    assert items
+    assert all(item.source and all(isinstance(s, TrackSource) for s in item.source) for item in items)
+
+    wire = pb2.DoclingDocument()
+    wire.ParseFromString(docling_document_to_proto(doc).SerializeToString())
+    back = proto_to_docling_document(wire)
+
+    assert back == doc
+    assert back.export_to_dict() == doc.export_to_dict()
+    assert [c.cref for c in back.tracks[0].children] == [c.cref for c in doc.tracks[0].children]
+    back_items = [*back.texts, *back.pictures, *back.tables]
+    for item, rt in zip(items, back_items, strict=True):
+        assert type(rt) is type(item)
+        assert rt.source == item.source
+        for s in rt.source:
+            assert isinstance(s, TrackSource)
+            assert (s.start_time is None) == (s.end_time is None)
