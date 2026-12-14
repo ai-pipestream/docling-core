@@ -1,0 +1,52 @@
+Docling core upstream sync receipt, 2026-12-14 (America/New_York)
+
+Fork: ai-pipestream/docling-core
+Branch: sync/upstream-2026-12-14
+Host: krick, ~/grok-work/sync-1214/docling-core
+Base: fork main ac11cf902f46e8b632fb15b300e1a17226f33946
+Upstream merged (fetched only, nothing pushed to docling-project):
+  docling-project/docling-core main 3993800191ef10e2d863574fe8217d821bcab2f4
+Merge commit: 31cc165 (parents ac11cf9 3993800), no conflicts
+Test commit: de2eaef
+Author/committer: Kristian Rickert <krickert@gmail.com>
+Package version: 2.110.0. Schema CURRENT_VERSION: 1.13.0
+Python 3.13.13 (uv-managed), protobuf 7.36.2, uv 0.11.16
+
+Merge strategy: ort merge, no rebase, no force-push.
+
+## Upstream commit merged
+
+3993800 fix: keep the semantic elements of a track turn and close the WebVTT cue gaps (#1127)
+
+No new model fields. A track turn that mixes text and semantic elements now
+reads as one cue per element, each with the turn's TrackSource. WebVTT export
+counts untimed cues held in inline runs and adds cue rules.
+
+## Test added
+
+tests/test_proto_conversion.py::test_mixed_track_turn_cues_survive_proto
+  [text-then-elements | elements-then-turn | untimed-element-first]
+  DocLang deserialize, protobuf encode, wire bytes, decode. Asserts the
+  document, export dict, track children order, item types and every
+  TrackSource (times both set or both unset) come back unchanged.
+
+## Results on de2eaef
+
+All commands: HF_TOKEN unset, CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES empty.
+
+  uv run --no-sync pytest -rs -q -p no:cacheprovider --maxfail=0 tests
+  2139 passed, 13 skipped, 67 xfailed, 0 failed, rc 0
+  (merge commit 31cc165 alone: 2134 passed, 13 skipped, 67 xfailed, rc 0)
+
+  uv run --no-sync pytest -q -p no:cacheprovider --maxfail=0 packages/dclq/tests
+  13 passed, rc 0
+
+  uv run --no-sync prek run --all-files
+  rc 0 (all hooks passed)
+
+Skips (13): 6 tests/test_hierarchy.py ("Invalid doc ..."),
+6 tests/test_inline_whitespace_contract.py ("kept in <content>"),
+1 tests/test_proto_conversion.py (DOCLING_WIRE_SCHEMA_PROTO unset).
+
+Logs on krick: ~/grok-work/sync-1214/receipts/core-tests-2.log,
+core-dclq-2.log, core-prek-2.log
