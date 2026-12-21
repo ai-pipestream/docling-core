@@ -1,0 +1,57 @@
+Docling core upstream sync receipt, 2026-12-21 (America/New_York)
+
+Fork: ai-pipestream/docling-core
+Branch: ai-pipestream/sync-upstream-f44581a-9470
+Host: Cursor cloud agent, /agent/repos/docling-core
+Base: fork main 6d0b2db3a50becb608f58282473570b83d10add8
+Upstream merged (fetched only, nothing pushed to docling-project):
+  docling-project/docling-core main f44581a398014e0f687bbc775f4124437cec9928
+Merge commit: bfb242c (parents 6d0b2db f44581a), no conflicts
+Author/committer: Kristian Rickert <krickert@gmail.com>
+Package version: 2.110.0. Schema CURRENT_VERSION: 1.13.0
+Python 3.13.18 (uv-managed), protobuf 7.36.2, uv 0.14.0
+
+Merge strategy: ort merge, no rebase, no force-push.
+
+feat/add-protobuf: exists on origin at d2679aa. That tip is a merge of fork
+main 6d0b2db. Protobuf sources already live on fork main. This sync branches
+from main.
+
+## Upstream commits merged
+
+7fdeaa4 docs: clarify remote filename parameters (#1052)
+f44581a perf(chunker): skip redundant token counts in the line splitter (#1054)
+
+No new model fields. #1052 updates resolve_remote_filename docstring and
+adds a str annotation on fallback_filename. #1054 reuses one combined token
+count in LineBasedTokenChunker and counts remaining tokens only on the
+omit-prefix path. document.py, constants.py, proto/, and docs/DoclingDocument.json
+are unchanged versus fork main.
+
+## Results on bfb242c
+
+All commands: HF_TOKEN unset, CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES empty.
+
+  uv run --no-sync pytest -rs -q -p no:cacheprovider --maxfail=0 tests
+  2139 passed, 13 skipped, 67 xfailed, 0 failed, rc 0
+  (first run on a clean tree: 2137 passed, 13 skipped, 67 xfailed, rc 0.
+   tests/test_hierarchy.py parametrizes Path("tests/data/doc").glob("*.json").
+   The first run generated gitignored constructed_doc.embedded.json and
+   constructed_doc.referenced.json, so the second run collected those two
+   extra cases. Both runs: 0 failed.)
+
+  uv run --no-sync pytest -q -p no:cacheprovider --maxfail=0 packages/dclq/tests
+  13 passed, rc 0
+
+  uv run --no-sync pytest -q -p no:cacheprovider tests/test_proto_conversion.py tests/test_proto_table_cell_offsets.py
+  117 passed, 1 skipped, rc 0
+
+  uv run --no-sync pytest -q -p no:cacheprovider tests/test_line_chunker.py
+  35 passed, rc 0
+
+  uv run --no-sync prek run --all-files
+  rc 0 (all hooks passed)
+
+Skips (13): 6 tests/test_hierarchy.py ("Invalid doc ..."),
+6 tests/test_inline_whitespace_contract.py ("kept in <content>"),
+1 tests/test_proto_conversion.py (DOCLING_WIRE_SCHEMA_PROTO unset).
