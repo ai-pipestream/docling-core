@@ -81,7 +81,7 @@ class TripletTableLayout(TableLayout):
                 parts.append(texts[0])
                 continue
             for idx in range(1 if has_key else 0, len(texts)):
-                if header is None and not has_key and not texts[idx]:
+                if not has_key and not texts[idx] and (header is None or not header[idx]):
                     continue
                 # With both labels, an empty one is written too, as in TripletTableSerializer.
                 labels = [texts[0]] if has_key else []
@@ -128,6 +128,9 @@ class TripletTableSerializer(BaseTableSerializer):
             layout = TripletTableLayout(rows=rows, first_row=first_row)
 
         triplets = layout.render(header=layout.header, rows=layout.rows, has_key=layout.key_cols > 0)
+        if layout.header is not None and layout.key_cols == 0:
+            # Without a label, each value still has an equals sign.
+            triplets = ". ".join(f"{layout.header[0]} = {row[0]}" for row in layout.rows)
         # They are on a line of their own. A short table could also be found within its caption.
         start = f"\n{table_text}\n".find(f"\n{triplets}\n")
         if start < 0 and table_text.count(triplets) == 1:

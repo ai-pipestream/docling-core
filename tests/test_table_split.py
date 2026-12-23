@@ -50,6 +50,7 @@ from docling_core.types.doc import (
     DoclingDocument,
     ProvenanceItem,
     RichTableCell,
+    SectionHeaderItem,
     Size,
     TableCell,
     TableData,
@@ -186,7 +187,12 @@ def split(
         **{"merge_peers": False, **kwargs},
     )
     chunks = list(chunker.chunk(doc))
+    # Such tables only have a chunk for their headings.
+    is_blank = not any(
+        cell.text.strip() for table in doc.tables for cell in table.data.table_cells if not cell.column_header
+    )
     for chunk in chunks:
+        assert chunk.text.strip() or is_blank, "empty chunk"
         assert chunker.tokenizer.count_tokens(chunker.contextualize(chunk)) <= max_tokens, chunk.text
     return chunks
 
@@ -232,7 +238,8 @@ def check_content(
         ]
         has_text = any(written(cell, fmt) in chunk.text for cell in cells if cell.strip())
         # Without a header, the default format has the number of the column as its label.
-        assert has_text or (fmt == "triplet" and header_rows == 0), "chunk with nothing but markup"
+        numbered = fmt == "triplet" and header_rows == 0 and not single_column
+        assert has_text or numbered, "chunk with nothing but markup"
 
     found: dict[tuple[int, int], list[tuple[int, int] | None]] = {}
     order = []
@@ -364,6 +371,92 @@ def test_blank_cells_without_room_for_their_labels_get_no_chunk(fmt, num_blank, 
     assert all(any(char.isalnum() for char in chunk.text) for chunk in chunks if chunk.meta.table_slices)
     if fmt == "triplet":
         assert not any(chunk.text.startswith((".", " =")) for chunk in chunks)
+
+
+def test_blank_cell_next_to_text_leaves_no_separator():
+    grid = [["Name", words(30, "a"), words(30, "b"), "C"], [words(35, "name"), "", "value", words(40, "v")]]
+    texts = [chunk.text for chunk in split(make_doc(grid), CELLS, fmt="triplet", max_tokens=100)]
+    assert "value" in texts
+
+    grid = [["Name", "", "Price"], [words(30, "name"), "", "12"], ["b", "x", "13"]]
+    texts = [chunk.text for chunk in split(make_doc(grid), CELLS, fmt="triplet", max_tokens=60)]
+    assert any(text.startswith("Price = 12") for text in texts)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_row_name_is_not_repeated_for_blank_cells_alone(fmt):
+    grid = [["Name", "A", words(35, "label"), "C"], ["alpha", words(30, "a"), "", words(40, "v")]]
+    chunks = split(make_doc(grid), CELLS, fmt=fmt, tokenizer="joining", max_tokens=60)
+    assert all(any(cell in chunk.text for cell in ("a0", "label0", "v0", "v39")) for chunk in chunks)
+    check_content(grid, chunks, fmt, CELLS, 1)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("strategy", TableSplitStrategy)
+def test_blank_rows_add_no_chunks(fmt, strategy):
+    """The labels are still written if no other row shows them."""
+    filled = [row for num, row in enumerate(WIDE) if num]
+    blank = [""] * len(WIDE[0])
+    grid = [WIDE[0], *(row for name_row in filled for row in (name_row, blank))]
+    for guard in (None, TableSplitGuard(strategy=ANYWHERE, max_row_ratio=0.4)):
+        options = TableSplitOptions(strategy=strategy, guard=guard)
+        expected = split(make_doc(WIDE), options, fmt=fmt, max_tokens=40)
+        chunks = split(make_doc(grid), options, fmt=fmt, max_tokens=40)
+        assert len(chunks) <= len(expected) + 1
+        check_content(grid, chunks, fmt, strategy if strategy != CELLS or not guard else ANYWHERE, 1)
+
+    chunks = split(make_doc([WIDE[0], *[blank] * 30]), strategy, fmt=fmt, max_tokens=40)
+    text = " ".join(chunk.text for chunk in chunks)
+    assert all(label in text for label in WIDE[0][1:])
+    assert all("Metric" in chunk.text for chunk in chunks)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("num_cols", [8, 400])
+def test_blank_table_keeps_its_headings(fmt, num_cols):
+    """The heading of the section is in no other chunk."""
+    doc = make_doc([[""] * num_cols for _ in range(30)], heading="Appendix C")
+    doc.add_heading("Next section")
+    doc.add_text(label=DocItemLabel.TEXT, text="body text")
+    for strategy in TableSplitStrategy:
+        chunks = split(doc, strategy, fmt=fmt)
+        assert [(chunk.text, chunk.meta.headings) for chunk in chunks] == [
+            ("", ["Appendix C"]),
+            ("body text", ["Next section"]),
+        ]
+
+
+def test_label_is_not_written_early_for_a_blank_cell():
+    grid = [["Name", words(30, "label"), "C"], ["", "", words(40, "v")], ["b", "x", "y"]]
+    chunks = split(make_doc(grid), CELLS, tokenizer="joining", max_tokens=60)
+    assert len(chunks) == 2
+    check_content(grid, chunks, "markdown", CELLS, 1)
+
+
+def test_column_whose_first_cell_is_blank_is_split_by_cells():
+    """The default format writes ` = value` for each cell then."""
+    grid = [["H"], [""], *([words(3, f"v{row}-") if row % 3 == 0 else ""] for row in range(60))]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        chunks = split(make_doc(grid), CELLS, fmt="triplet", max_tokens=40)
+    assert all(chunk.meta.table_slices for chunk in chunks)
+    check_content(grid, chunks, "triplet", CELLS, 1)
+
+
+@pytest.mark.parametrize("merge_peers", [True, False])
+@pytest.mark.parametrize("heading", ["", "Section", words(20, "heading")])
+def test_caption_and_footnote_have_no_empty_chunks(merge_peers, heading):
+    """The chunks with their text name them, also if the heading is too large to be repeated."""
+    doc = make_doc(NOTES, heading=heading, caption="Table 1: notes", footnote="Estimates.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        chunks = split(doc, CELLS, merge_peers=merge_peers)
+    refs = [list(dict.fromkeys(item.self_ref for item in chunk.meta.doc_items)) for chunk in chunks]
+    (table,), captions, footnotes = doc.tables, doc.tables[0].captions, doc.tables[0].footnotes
+    assert refs[0] == [captions[0].cref, table.self_ref]
+    assert refs[-1] == [table.self_ref, footnotes[0].cref]
+    assert all(ref == [table.self_ref] for ref in refs[1:-1])
+    assert chunks[0].text.startswith("Table 1: notes\n\n|")
 
 
 def test_rows_leaves_out_the_header_to_keep_a_row_whole():
@@ -604,7 +697,7 @@ def test_large_row_name_is_not_repeated_for_small_cells():
 
 def test_caption_does_not_split_a_row_that_fits_without_it():
     grid = [["Name", "Notes"], ["a", words(16)], ["b", words(16)]]
-    chunks = [chunk for chunk in split(make_doc(grid, caption=words(20, "caption")), CELLS) if chunk.text]
+    chunks = split(make_doc(grid, caption=words(20, "caption")), CELLS)
     assert chunks[0].text == words(20, "caption")
     assert [chunk.text for chunk in chunks[1:]] == [chunk.text for chunk in split(make_doc(grid), CELLS)]
 
@@ -639,14 +732,14 @@ def test_caption_that_holds_the_text_of_the_table():
 @pytest.mark.parametrize("strategy", TableSplitStrategy)
 def test_footnote_is_not_read_as_a_row(strategy):
     doc = make_doc([*NOTES[:3]], footnote="Dates are estimates.")
-    texts = [chunk.text for chunk in split(doc, strategy) if chunk.text]
+    texts = [chunk.text for chunk in split(doc, strategy)]
     assert texts[-1].endswith("|\n\nDates are estimates.")
 
 
 def test_caption_and_footnote_are_written_once():
     doc = make_doc(NOTES, heading="Section", caption="Table 1: all items", footnote="Dates are estimates.")
     for strategy in TableSplitStrategy:
-        chunks = [chunk for chunk in split(doc, strategy) if chunk.text]
+        chunks = split(doc, strategy)
         header = "| Name | Status |" if strategy == COLUMNS else "| Name | Status | Notes |"
         assert chunks[0].text.startswith(f"Table 1: all items\n\n{header}\n")
         assert chunks[-1].text.endswith("\n\nDates are estimates.")
@@ -1145,7 +1238,7 @@ def random_cell(rng: random.Random, blank: float) -> str:
 def random_case(seed: int) -> dict[str, Any]:
     rng = random.Random(seed)
     num_cols = rng.choice([1, 2, 3, 5, 9, 20])
-    blank = rng.choice([0.0, 0.15, 0.15, 0.7])
+    blank = rng.choice([0.0, 0.15, 0.15, 0.7, 0.7, 1.0])
     grid = [[random_cell(rng, blank) for _ in range(num_cols)] for _ in range(rng.randint(2, 14))]
     header_rows = rng.choice([0, 1, 1, 1])
     guard = None
@@ -1182,9 +1275,13 @@ def random_case(seed: int) -> dict[str, Any]:
 def check_random_case(seed: int, tokenizer: str) -> None:
     case = random_case(seed)
     grid, doc, header_rows = case.pop("grid"), case.pop("doc"), case.pop("header_rows")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with warnings.catch_warnings(record=True) as issued:
+        warnings.simplefilter("always")
         chunks = split(doc, case.pop("options"), tokenizer=tokenizer, **case)
+    if any(isinstance(item, SectionHeaderItem) for item in doc.texts):
+        assert chunks or issued, "the section is missing"
+        if not any("chunks of this table will not have them" in str(warning.message) for warning in issued):
+            assert all(chunk.meta.headings for chunk in chunks)
     if not any(chunk.meta.table_slices for chunk in chunks):
         return  # the table fits
     options = random_case(seed)["options"]

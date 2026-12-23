@@ -370,8 +370,8 @@ class TableSplitter:
     def _emit(self, text: str, slices: list[TableSlice], cols: Sequence[int] = (), *, labels: bool) -> None:
         """Add a part that is known to fit after the pending lead.
 
-        A part without text is left out. This happens to blank cells whose labels are too large
-        to be repeated.
+        A part without text is left out. This happens to blank cells without a row name, if
+        their labels are too large to be repeated.
 
         Args:
             text: The text of the part.
@@ -379,9 +379,10 @@ class TableSplitter:
             cols: The columns that the part has text from.
             labels: Whether the part shows the labels of these columns.
         """
-        if text.strip():
-            self._pieces.append(TablePiece(self._lead + text, slices))
-            self._lead = ""
+        if not text.strip():
+            return
+        self._pieces.append(TablePiece(self._lead + text, slices))
+        self._lead = ""
         if labels:
             self._shown.update(cols)
         else:
@@ -554,6 +555,9 @@ class TableSplitter:
             if num == 0:
                 row = self._split_overflow(row, stop, cols, strategy=strategy, key=key, labels=labels)
                 continue
+            if all(self._is_blank(idx, cols, key=key) for idx in range(row, row + num)):
+                row, hint = row + num, num
+                continue  # this part would only show the labels again
             text = self._render(row, row + num, cols, labels=show, key=key)
             # Later groups of columns only repeat the row names.
             shown = (0, self._num_cols) if whole else self._cols_with_key(cols, key)
@@ -575,6 +579,8 @@ class TableSplitter:
         labels: bool,
     ) -> int:
         """Split a row that does not fit with its labels. Returns the next row to handle."""
+        if self._is_blank(row, (0, self._num_cols)):
+            return row + 1  # its parts would only show the labels again
         chosen = self._strategy_for(row, strategy)
         if chosen == TableSplitStrategy.ROWS:
             return self._keep_rows_whole(row, stop, strategy)
@@ -600,7 +606,7 @@ class TableSplitter:
         if row not in self._pathological:
             large_row = large_cell = False
             if guard.max_row_ratio is not None:
-                text = self._render(row, row + 1, self._all_cols, labels=False, key=self._key_cols > 0)
+                text = self._layout.render(header=None, rows=[self._rows[row]], has_key=self._key_cols > 0)
                 large_row = self._count_bare(text) > guard.max_row_ratio * self._budget
             if guard.max_cell_ratio is not None and not large_row:
                 limit = guard.max_cell_ratio * self._budget
@@ -629,7 +635,8 @@ class TableSplitter:
                 self._flush_lead()
                 continue
             if num == 0:
-                self._cut_row(row, with_header=False)
+                if not self._is_blank(row, (0, self._num_cols)):
+                    self._cut_row(row, with_header=False)
                 row += 1
                 continue
             text = self._render(row, row + num, self._all_cols, labels=False, key=key)
@@ -722,11 +729,19 @@ class TableSplitter:
                 continue
             text, part = text_of(num), (col, col + num)
             show = use_labels and self._may_label(part)
+            if not own_key and not show and self._is_blank(row, part):
+                col, hint = col + num, num
+                continue  # this part would only show the row name again
             slices = self._slices((row, row + 1), *self._ranges(part, own_key))
             self._emit(text, slices, self._with_key(part, key), labels=show)
             own_key = False
             col, hint = col + num, num
         return True
+
+    def _is_blank(self, row: int, cols: tuple[int, int], *, key: bool = False) -> bool:
+        """Whether some cells of a row have no text, and its name neither if `key` is set."""
+        cells = self._rows[row]
+        return not any(cells[col].strip() for col in self._with_key(cols, key))
 
     def _ranges(self, cols: tuple[int, int], own_key: bool) -> list[tuple[int, int]]:
         """The ranges of columns in a part, together with the key columns if `own_key` is set."""
@@ -764,7 +779,7 @@ class TableSplitter:
             try:
                 if cell.strip():
                     self._cut(cell, write, slices_of, cols=cols, labels=use_labels)
-                else:
+                elif use_labels or own_key:
                     self._write_blank(write, slices_of(0, len(cell)), cols, labels=use_labels)
             except NoRoomError:
                 if not use_labels and not use_key:

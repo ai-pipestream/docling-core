@@ -34,7 +34,7 @@ from docling_core.transforms.serializer.base import (
 )
 from docling_core.transforms.serializer.common import DocSerializer
 from docling_core.transforms.serializer.markdown import MARKDOWN_SEPARATOR_ROW_RE
-from docling_core.types.doc import DoclingDocument, SectionHeaderItem, TableItem, TitleItem
+from docling_core.types.doc import DocItem, DoclingDocument, SectionHeaderItem, TableItem, TitleItem
 
 _SEMCHUNK_AVAILABLE: bool = False
 _SEMCHUNK_IMPORT_ERROR: ImportError | None = None
@@ -381,7 +381,8 @@ class HybridChunker(BaseChunker):
             options: How to split the table.
 
         Returns:
-            Chunks that respect `max_tokens` with their context, in the order of the table.
+            Chunks that respect `max_tokens` with their context, in the order of the table. For a
+            table without any text, this is one chunk with its headings, or none if it has no headings.
 
         Raises:
             ValueError: If a single character does not fit in `max_tokens`.
@@ -423,7 +424,11 @@ class HybridChunker(BaseChunker):
 
         meta = doc_chunk.meta
         if meta.headings is not None:
-            context_len = self._count_chunk_tokens(DocChunk(text="", meta=meta))
+            headings_only = DocChunk(text="", meta=meta)
+            context_len = self._count_chunk_tokens(headings_only)
+            if layout.is_blank() and context_len <= self.max_tokens:
+                # Like a section without text. The headings are in no other chunk.
+                return [headings_only]
             if context_len <= options.max_label_ratio * self.max_tokens:
                 try:
                     return split(meta)
@@ -437,6 +442,52 @@ class HybridChunker(BaseChunker):
             )
             meta = meta.model_copy(update={"headings": None})
         return split(meta)
+
+    @staticmethod
+    def _fold_empty_captions(chunks: list[DocChunk]) -> list[DocChunk]:
+        """Move the captions and footnotes of tables to the chunks that have their text.
+
+        A table is written together with its caption and footnotes. If it is too large to be in one
+        chunk with these items, they are left in chunks without text.
+
+        Args:
+            chunks: The chunks of the document, in order.
+
+        Returns:
+            The chunks without the empty ones of captions and footnotes.
+        """
+        first_of: dict[str, int] = {}
+        last_of: dict[str, int] = {}
+        table_of: dict[str, str] = {}
+        for idx, chunk in enumerate(chunks):
+            for item in chunk.meta.doc_items:
+                if isinstance(item, TableItem) and chunk.text.strip():
+                    first_of.setdefault(item.self_ref, idx)
+                    last_of[item.self_ref] = idx
+                    table_of.update({ref.cref: item.self_ref for ref in [*item.captions, *item.footnotes]})
+
+        items_before: dict[int, list[DocItem]] = {}
+        items_after: dict[int, list[DocItem]] = {}
+        dropped: set[int] = set()
+        for idx, chunk in enumerate(chunks):
+            tables = {table_of.get(item.self_ref) for item in chunk.meta.doc_items}
+            if chunk.text.strip() or len(tables) != 1 or (table := tables.pop()) is None:
+                continue
+            dropped.add(idx)
+            if idx < first_of[table]:
+                items_before.setdefault(first_of[table], []).extend(chunk.meta.doc_items)
+            else:
+                items_after.setdefault(last_of[table], []).extend(chunk.meta.doc_items)
+
+        result: list[DocChunk] = []
+        for idx, chunk in enumerate(chunks):
+            if idx in dropped:
+                continue
+            if idx in items_before or idx in items_after:
+                doc_items = [*items_before.get(idx, []), *chunk.meta.doc_items, *items_after.get(idx, [])]
+                chunk = DocChunk(text=chunk.text, meta=chunk.meta.model_copy(update={"doc_items": doc_items}))
+            result.append(chunk)
+        return result
 
     def segment(self, doc_chunk: DocChunk, available_length: int, doc_serializer: BaseDocSerializer) -> list[str]:
         """Split a single doc chunk into a list of text segments.
@@ -824,6 +875,8 @@ class HybridChunker(BaseChunker):
         )  # type: ignore
         res = [x for c in res for x in self._split_by_doc_items(c, doc_serializer=my_doc_ser)]
         res = [x for c in res for x in self._split_using_plain_text(c, doc_serializer=my_doc_ser)]
+        if self.table_split is not None:
+            res = self._fold_empty_captions(res)
         if self.merge_peers:
             res = self._merge_chunks_with_matching_metadata(res)
         return iter(res)

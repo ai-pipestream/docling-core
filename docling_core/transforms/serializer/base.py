@@ -111,6 +111,11 @@ class TableLayout(BaseModel, ABC):
         """
         ...
 
+    def is_blank(self) -> bool:
+        """Whether there is no text in any cell or label, nor before or after the table."""
+        texts = [self.preamble, self.postamble, *(self.header or []), *(cell for row in self.rows for cell in row)]
+        return not any(text.strip() for text in texts)
+
 
 class BaseTableSerializer(ABC):
     """Base class for table item serializers."""
