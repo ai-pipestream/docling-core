@@ -198,3 +198,48 @@ def test_no_more_work_than_counting_line_by_line(tokenizer_name, lines, request)
 
     assert chunks == expected
     assert counting.chars <= line_by_line
+
+
+def test_guess_that_ends_on_a_line_without_a_line_end(wordpiece):
+    """The line after it joins its last word, so only a count of the joined text can tell if it fits."""
+    lines = [f"| cell {i} value |\n" for i in range(3)] + ["zqxv" * 20 + "zq", "xyz" * 12 + " tail words here\n"]
+    assert wordpiece.count_tokens("".join(lines[:4])) + wordpiece.count_tokens(lines[4]) > 110 + 8
+    assert wordpiece.count_tokens("".join(lines)) <= 110
+    chunker = LineBasedTokenChunker(tokenizer=wordpiece, max_tokens_override=110)
+
+    assert chunker.chunk_text(lines) == ["".join(lines)]
+
+
+@pytest.mark.parametrize("tokenizer_name", ["wordpiece", "bpe"])
+@pytest.mark.parametrize("prefix", ["", "| head |\n"])
+@pytest.mark.parametrize(("cells", "max_tokens"), [(1, 16), (1, 24), (2, 32), (2, 40), (3, 40), (3, 64), (6, 90)])
+def test_no_more_work_at_small_budgets(tokenizer_name, prefix, cells, max_tokens, request):
+    """With one to four lines per chunk there is little to save, but it must not cost more either."""
+    counting = CountingTokenizer(inner=request.getfixturevalue(tokenizer_name))
+    lines = [_row(i, cells=cells) for i in range(200)]
+    expected = _greedy_reference(counting, lines, max_tokens, prefix)
+    # Line by line, the line that starts a chunk is counted twice more: to see that it fits, and to add it.
+    line_by_line = counting.chars + 2 * sum(len(prefix) + len(lines[0]) for _ in expected[1:])
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=max_tokens, prefix=prefix)
+
+    counting.reset()
+    chunks = chunker.chunk_text(lines)
+
+    assert chunks == expected
+    assert counting.chars <= line_by_line
+
+
+def test_full_chunk_is_not_searched_for_room(wordpiece):
+    """When the chunk is full, only the word that joins its last word can still fit, not any part of a long line."""
+    counting = CountingTokenizer(inner=wordpiece)
+    lines = [_row(i, cells=10) for i in range(100, 112)]
+    assert wordpiece.count_tokens(lines[0]) > 32
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=32)
+
+    counting.reset()
+    chunks = chunker.chunk_text(lines)
+
+    assert "".join(chunks) == "".join(lines)
+    assert all(wordpiece.count_tokens(chunk) <= 32 for chunk in chunks)
+    # Trying every end of the line one after the other takes more than 20 calls for each chunk.
+    assert counting.calls <= 14 * len(chunks)
