@@ -67,3 +67,70 @@ def test_fitting_lines_cost_at_most_one_count_each(wordpiece):
 
     assert chunks == ["".join(lines)]
     assert counting.calls <= len(lines)
+
+
+def _greedy_reference(tokenizer: BaseTokenizer, lines: list[str], max_tokens: int, prefix: str) -> list[str]:
+    """Pack lines one at a time, counting the whole chunk for each line.
+
+    Only valid when every line fits into a fresh chunk.
+    """
+    chunks: list[str] = []
+    current = prefix
+    for line in lines:
+        if tokenizer.count_tokens(current + line) <= max_tokens:
+            current += line
+        else:
+            chunks.append(current)
+            current = prefix + line
+    if current != prefix:
+        chunks.append(current)
+    return chunks
+
+
+@pytest.mark.parametrize("tokenizer_name", ["wordpiece", "bpe"])
+@pytest.mark.parametrize("max_tokens", [48, 200, 512])
+@pytest.mark.parametrize("prefix", ["", "| a | b |\n| --- | --- |\n"])
+def test_batched_lines_match_line_by_line_packing(tokenizer_name, max_tokens, prefix, request):
+    """Taking several lines per count gives the same chunks as taking one line per count."""
+    tokenizer = request.getfixturevalue(tokenizer_name)
+    lines = [_row(i, cells=1 + i % 4) for i in range(150)]
+    chunker = LineBasedTokenChunker(tokenizer=tokenizer, max_tokens_override=max_tokens, prefix=prefix)
+
+    chunks = chunker.chunk_text(lines)
+
+    assert chunks == _greedy_reference(tokenizer, lines, max_tokens, prefix)
+
+
+@pytest.mark.parametrize("max_tokens", [512, 8192])
+def test_fitting_lines_are_not_recounted_per_line(bpe, max_tokens):
+    """The work for short lines must not grow with the number of lines in a chunk."""
+    counting = CountingTokenizer(inner=bpe)
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=max_tokens)
+    lines = [_row(i) for i in range(1000)]
+    text = "".join(lines)
+
+    counting.reset()
+    chunks = chunker.chunk_text(lines)
+
+    assert "".join(chunks) == text
+    assert all(bpe.count_tokens(chunk) <= max_tokens for chunk in chunks)
+    # One count per line of the growing chunk costs about 15 times the input at
+    # 512 tokens and about 200 times at 8192.
+    assert counting.chars <= 8 * len(text)
+    assert counting.calls <= 8 * len(chunks) + 8
+
+
+def test_lines_without_tokens_are_batched(wordpiece):
+    """Lines that add no tokens give no tokens-per-character estimate, and must still be taken."""
+    counting = CountingTokenizer(inner=wordpiece)
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=16)
+    lines = ["\n"] * 200 + ["word\n"] * 40
+    assert wordpiece.count_tokens("\n" * 200) == 0
+
+    counting.reset()
+    chunks = chunker.chunk_text(lines)
+
+    assert "".join(chunks) == "".join(lines)
+    assert all(wordpiece.count_tokens(chunk) <= 16 for chunk in chunks)
+    assert chunks == _greedy_reference(wordpiece, lines, 16, "")
+    assert counting.calls < len(lines)

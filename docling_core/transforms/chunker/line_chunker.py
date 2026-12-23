@@ -2,8 +2,10 @@
 # For web site terms of use, trademark policy and other project policies please see https://lfprojects.org.
 
 import warnings
+from bisect import bisect_right
 from collections.abc import Iterator
 from functools import cached_property
+from itertools import accumulate
 from typing import Annotated, Any
 
 from pydantic import ConfigDict, Field, computed_field
@@ -192,38 +194,57 @@ class LineBasedTokenChunker(BaseChunker):
                 current = self.prefix
                 current_len = self.prefix_len
 
-        for line in lines:
+        # Running end offset of each line, used to estimate how many lines fit.
+        line_ends = list(accumulate(len(line) for line in lines))
+        index = 0
+
+        while index < len(lines):
+            # Take every whole line that fits into the current chunk in one go.
+            taken, taken_tokens = self._count_fitting_lines(lines, line_ends, index, current, current_len)
+            if taken:
+                current += "".join(lines[index : index + taken])
+                current_len = taken_tokens
+                index += taken
+                continue
+
+            line = lines[index]
+            index += 1
             pos = 0
+            # The check above already showed that the whole line does not fit.
+            fits_current: bool | None = False
 
             while True:
                 available = self.max_tokens - current_len
 
                 # If the remaining part fits entirely into current chunk → append and stop
-                combined_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=current)
-                if combined_tokens is not None:
-                    current += line[pos:]
-                    current_len = combined_tokens
-                    break
+                if fits_current is None:
+                    combined_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=current)
+                    if combined_tokens is not None:
+                        current += line[pos:]
+                        current_len = combined_tokens
+                        break
+                fits_current = None
 
                 # Remaining does NOT fit into current chunk.
                 # If it CAN fit into a fresh chunk → flush current and start new one.
                 fresh_prefix = self.prefix if self.prefix_len > 0 else ""
-                if self._fits_within_budget(line, pos, self.max_tokens, prefix=fresh_prefix):
+                fresh_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=fresh_prefix)
+                if fresh_tokens is not None:
                     if current:
                         chunks.append(current)
                     # Only add prefix to new chunks if it fits (prefix_len > 0)
-                    current = fresh_prefix
-                    current_len = self.prefix_len
-                    # loop continues to retry fitting `line[pos:]`
-                    continue
+                    current = fresh_prefix + line[pos:]
+                    current_len = fresh_tokens
+                    break
 
                 # Check if omitting prefix would allow the line to fit
                 # (only if line itself is not larger than max_tokens)
-                if (
-                    self.omit_prefix_on_overflow
-                    and self.prefix_len > 0
-                    and self._fits_within_budget(line, pos, self.max_tokens)
-                ):
+                bare_tokens = (
+                    self._tokens_if_fits(line, pos, self.max_tokens)
+                    if self.omit_prefix_on_overflow and self.prefix_len > 0
+                    else None
+                )
+                if bare_tokens is not None:
                     # Warn once when prefix is actually omitted
                     if not self._prefix_omitted_warned:
                         warnings.warn(
@@ -239,10 +260,9 @@ class LineBasedTokenChunker(BaseChunker):
                     # Only append current if it contains more than just the prefix
                     if current and current != self.prefix:
                         chunks.append(current)
-                    current = ""
-                    current_len = 0
-                    # loop continues to retry fitting `line[pos:]` without prefix
-                    continue
+                    current = line[pos:]
+                    current_len = bare_tokens
+                    break
 
                 # Remaining is too large even for an empty chunk → split it.
                 # Split off the first segment that fits into current.
@@ -322,6 +342,51 @@ class LineBasedTokenChunker(BaseChunker):
             chunks.append(current)
 
         return chunks
+
+    def _count_fitting_lines(
+        self,
+        lines: list[str],
+        line_ends: list[int],
+        index: int,
+        current: str,
+        current_len: int,
+    ) -> tuple[int, int]:
+        """Find how many whole lines from `lines[index:]` fit into `current`.
+
+        Returns `(n, tokens)`, where `tokens` is the token count of `current` plus those `n` lines,
+        or `(0, current_len)` if the first line does not fit. The count grows with the number of
+        lines, so the search guesses `n` from the tokens per character seen so far instead of
+        counting the growing chunk once per line. Every accepted `n` was counted, so the result
+        always fits.
+        """
+        budget = self.max_tokens
+        first_tokens = self._tokens_if_fits(lines[index], 0, budget, prefix=current)
+        if first_tokens is None:
+            return 0, current_len
+
+        fits, fits_tokens = 1, first_tokens
+        max_n = len(lines) - index
+        too_many = max_n + 1  # smallest line count known not to fit
+        start = line_ends[index] - len(lines[index])
+        probes = 0
+
+        while fits + 1 < too_many:
+            guess = 2 * fits if too_many > max_n else (fits + too_many) // 2
+            gained = fits_tokens - current_len
+            if probes < 4 and gained > 0:
+                # Scale the characters taken so far to the token budget that is left.
+                fit_chars = (line_ends[index + fits - 1] - start) * (budget - current_len) / gained
+                guess = bisect_right(line_ends, start + fit_chars, index, len(lines)) - index
+            guess = max(fits + 1, min(guess, too_many - 1))
+            probes += 1
+
+            tok_count = self.tokenizer.count_tokens(current + "".join(lines[index : index + guess]))
+            if tok_count <= budget:
+                fits, fits_tokens = guess, tok_count
+            else:
+                too_many = guess
+
+        return fits, fits_tokens
 
     def split_by_token_limit(
         self,
