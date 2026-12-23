@@ -274,7 +274,10 @@ class TableSplitter:
     # ------------------------------------------------------------------ text
 
     def _render(self, start: int, stop: int, cols: tuple[int, int], *, labels: bool, key: bool) -> str:
-        """Write rows [start, stop) with the columns in `cols`, after the key columns if `key` is set."""
+        """Write rows [start, stop) with the columns in `cols`, after the key columns if `key` is set.
+
+        Returns an empty text if all of these cells and labels are blank.
+        """
         key_cols = self._key_cols if key else 0
         first, last = cols
         if first == key_cols and last == self._num_cols:
@@ -282,14 +285,20 @@ class TableSplitter:
         else:
             header = self._layout.header and [*self._layout.header[:key_cols], *self._layout.header[first:last]]
             rows = [[*row[:key_cols], *row[first:last]] for row in self._rows[start:stop]]
-        return self._layout.render(header=header if labels else None, rows=rows, has_key=key)
+        return self._render_texts(header if labels else None, rows, key)
 
     def _render_cell(self, row: int, col: int, text: str, *, labels: bool, key: bool) -> str:
         """Write one cell with the given text in place of its own."""
         key_cols = self._key_cols if key else 0
         header = self._layout.header and [*self._layout.header[:key_cols], self._layout.header[col]]
         cells = [*self._rows[row][:key_cols], text]
-        return self._layout.render(header=header if labels else None, rows=[cells], has_key=key)
+        return self._render_texts(header if labels else None, [cells], key)
+
+    def _render_texts(self, header: list[str] | None, rows: list[list[str]], has_key: bool) -> str:
+        """Write some labels and cells, or nothing if there would only be markup."""
+        if not any(text.strip() for texts in [header or [], *rows] for text in texts):
+            return ""
+        return self._layout.render(header=header, rows=rows, has_key=has_key)
 
     @property
     def _all_cols(self) -> tuple[int, int]:
@@ -361,8 +370,8 @@ class TableSplitter:
     def _emit(self, text: str, slices: list[TableSlice], cols: Sequence[int] = (), *, labels: bool) -> None:
         """Add a part that is known to fit after the pending lead.
 
-        A part without text is left out. Empty cells are written that way in formats where the
-        labels are all there is around them, if the labels are too large to be repeated.
+        A part without text is left out. This happens to blank cells whose labels are too large
+        to be repeated.
 
         Args:
             text: The text of the part.

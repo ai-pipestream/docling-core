@@ -81,6 +81,8 @@ class TripletTableLayout(TableLayout):
                 parts.append(texts[0])
                 continue
             for idx in range(1 if has_key else 0, len(texts)):
+                if header is None and not has_key and not texts[idx]:
+                    continue
                 # With both labels, an empty one is written too, as in TripletTableSerializer.
                 labels = [texts[0]] if has_key else []
                 if header is not None and (has_key or header[idx]):

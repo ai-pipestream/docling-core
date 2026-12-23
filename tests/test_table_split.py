@@ -188,7 +188,6 @@ def split(
     chunks = list(chunker.chunk(doc))
     for chunk in chunks:
         assert chunker.tokenizer.count_tokens(chunker.contextualize(chunk)) <= max_tokens, chunk.text
-        assert chunk.text.strip() or not chunk.meta.table_slices, "part of a table without text"
     return chunks
 
 
@@ -220,6 +219,20 @@ def check_content(
         # The first body row is the label of the others.
         label_rows = (first_row, first_row + 1)
         first_row += 1
+
+    for chunk in chunks:
+        slices = chunk.meta.table_slices or []
+        if not slices or slices[-1].partial:
+            continue  # a part of a cell or label, or of a row that can be cut anywhere, also after its last value
+        rows = {row for sl in slices for row in range(sl.row_start, sl.row_end)}
+        cols = {col for sl in slices for col in range(sl.col_start, sl.col_end)}
+        # The cells of the chunk, their labels, and the row names of up to two columns.
+        cells = [
+            grid[row][col] for row in rows.union(range(first_row)) for col in cols.union(range(min(2, len(grid[0]))))
+        ]
+        has_text = any(written(cell, fmt) in chunk.text for cell in cells if cell.strip())
+        # Without a header, the default format has the number of the column as its label.
+        assert has_text or (fmt == "triplet" and header_rows == 0), "chunk with nothing but markup"
 
     found: dict[tuple[int, int], list[tuple[int, int] | None]] = {}
     order = []
@@ -340,11 +353,17 @@ def test_columns_does_not_split_a_table_whose_rows_fit():
     assert [c.text for c in split(make_doc(grid), COLUMNS)] == [c.text for c in split(make_doc(grid), CELLS)]
 
 
-def test_blank_cell_without_room_for_its_labels_gets_no_chunk():
-    grid = [["Name", words(30, "label"), "C"], [words(30, "name"), "", words(30, "v")]]
-    chunks = split(make_doc(grid), CELLS, fmt="triplet", max_tokens=60)
-    assert [chunk.text for chunk in chunks if "v0" in chunk.text] == [f"C = {words(30, 'v')}"]
-    check_content(grid, chunks, "triplet", CELLS, 1)
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("num_blank", [1, 2, 3])
+@pytest.mark.parametrize("strategy", [CELLS, COLUMNS])
+def test_blank_cells_without_room_for_their_labels_get_no_chunk(fmt, num_blank, strategy):
+    labels = [words(30, f"label{idx}-") for idx in range(num_blank)]
+    grid = [["Name", *labels, "C"], [words(30, "name"), *[""] * num_blank, words(30, "v")]]
+    chunks = split(make_doc(grid, footnote="Estimates."), strategy, fmt=fmt, max_tokens=60)
+    check_content(grid, chunks, fmt, strategy, 1)
+    assert all(any(char.isalnum() for char in chunk.text) for chunk in chunks if chunk.meta.table_slices)
+    if fmt == "triplet":
+        assert not any(chunk.text.startswith((".", " =")) for chunk in chunks)
 
 
 def test_rows_leaves_out_the_header_to_keep_a_row_whole():
@@ -1099,10 +1118,10 @@ def test_work_grows_linearly_with_one_cell():
 # ----------------------------------------------------------------------- random tables
 
 
-def random_cell(rng: random.Random) -> str:
-    kind = rng.random()
-    if kind < 0.15:
+def random_cell(rng: random.Random, blank: float) -> str:
+    if rng.random() < blank:
         return ""
+    kind = rng.random()
     if kind < 0.7:
         return words(rng.randint(1, 4), rng.choice(["ab", "Zeta-", "7.", "µ"]))
     if kind < 0.85:
@@ -1115,7 +1134,8 @@ def random_cell(rng: random.Random) -> str:
 def random_case(seed: int) -> dict[str, Any]:
     rng = random.Random(seed)
     num_cols = rng.choice([1, 2, 3, 5, 9, 20])
-    grid = [[random_cell(rng) for _ in range(num_cols)] for _ in range(rng.randint(2, 14))]
+    blank = rng.choice([0.0, 0.15, 0.15, 0.7])
+    grid = [[random_cell(rng, blank) for _ in range(num_cols)] for _ in range(rng.randint(2, 14))]
     header_rows = rng.choice([0, 1, 1, 1])
     guard = None
     if rng.random() < 0.4:
