@@ -1004,6 +1004,17 @@ def test_characters_that_only_fit_together():
     assert [piece.text for piece in pieces] == ["abc"] * 7
 
 
+def test_cut_is_not_moved_to_whitespace_if_the_shorter_text_has_more_tokens():
+    """The two words are one token together, but each of their letters alone is 20."""
+
+    def count(text: str) -> int:
+        whole = text.count("ab cd")
+        return whole + 20 * (len(text) - 5 * whole)
+
+    pieces = split_layout(PlainLayout(rows=[["ab cd" * 3]]), count, 1)
+    assert [piece.text for piece in pieces] == ["ab cd"] * 3
+
+
 def test_long_text_with_few_tokens_is_not_split():
     grid = [["Name", "Notes"], ["a", " ".join(["y" * 3000] * 3)], ["b", words(60)]]
 
