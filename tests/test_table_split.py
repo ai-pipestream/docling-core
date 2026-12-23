@@ -188,6 +188,7 @@ def split(
     chunks = list(chunker.chunk(doc))
     for chunk in chunks:
         assert chunker.tokenizer.count_tokens(chunker.contextualize(chunk)) <= max_tokens, chunk.text
+        assert chunk.text.strip() or not chunk.meta.table_slices, "part of a table without text"
     return chunks
 
 
@@ -337,6 +338,13 @@ def test_columns_repeats_the_row_name_in_each_group():
 def test_columns_does_not_split_a_table_whose_rows_fit():
     grid = [["Name", "Value"], *([f"row {row}", words(5)] for row in range(20))]
     assert [c.text for c in split(make_doc(grid), COLUMNS)] == [c.text for c in split(make_doc(grid), CELLS)]
+
+
+def test_blank_cell_without_room_for_its_labels_gets_no_chunk():
+    grid = [["Name", words(30, "label"), "C"], [words(30, "name"), "", words(30, "v")]]
+    chunks = split(make_doc(grid), CELLS, fmt="triplet", max_tokens=60)
+    assert [chunk.text for chunk in chunks if "v0" in chunk.text] == [f"C = {words(30, 'v')}"]
+    check_content(grid, chunks, "triplet", CELLS, 1)
 
 
 def test_rows_leaves_out_the_header_to_keep_a_row_whole():

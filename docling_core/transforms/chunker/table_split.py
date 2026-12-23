@@ -25,7 +25,11 @@ class TableSplitStrategy(str, Enum):
     """
 
     ROWS = "rows"
-    """Keep the row whole and leave out the header. A row that is too large even so is cut as text."""
+    """Keep the row whole and leave out the header. A row that is too large even so is cut as text.
+
+    The default table format of the chunker writes the labels next to each value, so they cannot be
+    left out there. The row is then cut as text, as with ``ANYWHERE``.
+    """
 
     COLUMNS = "columns"
     """Split the whole table into groups of columns, so that its rows fit. Each group repeats the row names."""
@@ -34,7 +38,7 @@ class TableSplitStrategy(str, Enum):
     """Split only this row, between cells. Each part repeats the row name and the labels of its columns."""
 
     ANYWHERE = "anywhere"
-    """Cut the text of the row wherever the chunk is full, and repeat the header."""
+    """Cut the text of the row wherever the chunk is full, and repeat the header if it is small enough."""
 
 
 class TableSplitGuard(BaseModel):
@@ -91,8 +95,9 @@ class TableSplitOptions(BaseModel):
         bool,
         Field(
             description=(
-                "Whether each part of a split row repeats the row name, i.e. the leading cells marked as row "
-                "headers, or else the first cell. False has no effect on formats that write it next to each value."
+                "Whether each part of a split row repeats the row name. In Markdown, this is the leading cells marked "
+                "as row headers, or else the first cell. The default table format of the chunker writes the first "
+                "cell next to each value, so there it is repeated in any case."
             )
         ),
     ] = True
@@ -103,8 +108,9 @@ class TableSplitOptions(BaseModel):
             lt=1,
             description=(
                 "The share of `max_tokens` that the header, a label or a row name may take to be repeated in the "
-                "parts of a split row. Above it, it is written once instead, so that it cannot crowd out the values. "
-                "Headings above it are left out of the chunks of the table, with a warning."
+                "parts of a split row. Section headings and markup in the same chunk count towards it. Above it, it "
+                "is written once instead, so that it cannot crowd out the values. Headings that are above it on "
+                "their own are left out of the chunks of the table, with a warning."
             ),
         ),
     ] = 0.5
@@ -355,14 +361,18 @@ class TableSplitter:
     def _emit(self, text: str, slices: list[TableSlice], cols: Sequence[int] = (), *, labels: bool) -> None:
         """Add a part that is known to fit after the pending lead.
 
+        A part without text is left out. Empty cells are written that way in formats where the
+        labels are all there is around them, if the labels are too large to be repeated.
+
         Args:
             text: The text of the part.
             slices: The position of the part.
             cols: The columns that the part has text from.
             labels: Whether the part shows the labels of these columns.
         """
-        self._pieces.append(TablePiece(self._lead + text, slices))
-        self._lead = ""
+        if text.strip():
+            self._pieces.append(TablePiece(self._lead + text, slices))
+            self._lead = ""
         if labels:
             self._shown.update(cols)
         else:
@@ -764,8 +774,7 @@ class TableSplitter:
         text = write("")
         if not self._fits(text):
             raise NoRoomError(f"An empty cell cannot fit within the token budget of {self._budget}")
-        if text:
-            self._emit(text, slices, cols, labels=labels)
+        self._emit(text, slices, cols, labels=labels)
 
     def _cut(
         self,
