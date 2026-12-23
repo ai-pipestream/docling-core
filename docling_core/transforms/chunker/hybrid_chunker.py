@@ -469,15 +469,18 @@ class HybridChunker(BaseChunker):
         items_before: dict[int, list[DocItem]] = {}
         items_after: dict[int, list[DocItem]] = {}
         dropped: set[int] = set()
+        kept_headings: set[tuple[str, ...]] = set()
         for idx, chunk in enumerate(chunks):
             tables = {table_of.get(item.self_ref) for item in chunk.meta.doc_items}
             if chunk.text.strip() or len(tables) != 1 or (table := tables.pop()) is None:
                 continue
+            target = first_of[table] if idx < first_of[table] else last_of[table]
+            headings = tuple(chunk.meta.headings or ())
+            if headings and chunks[target].meta.headings != chunk.meta.headings and headings not in kept_headings:
+                kept_headings.add(headings)
+                continue  # the headings of this chunk would be written nowhere else
             dropped.add(idx)
-            if idx < first_of[table]:
-                items_before.setdefault(first_of[table], []).extend(chunk.meta.doc_items)
-            else:
-                items_after.setdefault(last_of[table], []).extend(chunk.meta.doc_items)
+            (items_before if idx < first_of[table] else items_after).setdefault(target, []).extend(chunk.meta.doc_items)
 
         result: list[DocChunk] = []
         for idx, chunk in enumerate(chunks):

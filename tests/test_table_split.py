@@ -192,7 +192,7 @@ def split(
         cell.text.strip() for table in doc.tables for cell in table.data.table_cells if not cell.column_header
     )
     for chunk in chunks:
-        assert chunk.text.strip() or is_blank, "empty chunk"
+        assert chunk.text.strip() or is_blank or chunk.meta.headings, "empty chunk"
         assert chunker.tokenizer.count_tokens(chunker.contextualize(chunk)) <= max_tokens, chunk.text
     return chunks
 
@@ -451,9 +451,16 @@ def test_caption_and_footnote_have_no_empty_chunks(merge_peers, heading):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         chunks = split(doc, CELLS, merge_peers=merge_peers)
+    has_caption = True
+    if heading and heading != "Section":
+        # the heading is too large for the chunks of the table, so only this chunk keeps it
+        assert not chunks[0].text.strip() and chunks[0].meta.headings == [heading]
+        assert [item.self_ref for item in chunks[0].meta.doc_items] == [doc.tables[0].captions[0].cref]
+        chunks = chunks[1:]
+        has_caption = False
     refs = [list(dict.fromkeys(item.self_ref for item in chunk.meta.doc_items)) for chunk in chunks]
     (table,), captions, footnotes = doc.tables, doc.tables[0].captions, doc.tables[0].footnotes
-    assert refs[0] == [captions[0].cref, table.self_ref]
+    assert refs[0] == ([captions[0].cref, table.self_ref] if has_caption else [table.self_ref])
     assert refs[-1] == [table.self_ref, footnotes[0].cref]
     assert all(ref == [table.self_ref] for ref in refs[1:-1])
     assert chunks[0].text.startswith("Table 1: notes\n\n|")
@@ -1303,3 +1310,15 @@ def test_random_tables(tokenizer):
             check_random_case(seed, tokenizer)
         except AssertionError as err:
             raise AssertionError(f"seed {seed} with {tokenizer}: {err}") from err
+
+
+def test_heading_that_only_the_chunk_of_the_caption_has_is_not_folded_away():
+    """A heading that is too large for the chunks of the table stays in the chunk without text."""
+    heading = words(14, "heading")
+    doc = make_doc(
+        [["A", "B"], *[[words(6, "a"), words(6, "b")] for _ in range(12)]], heading=heading, caption="Caption"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        chunks = split(doc, TableSplitOptions(strategy=CELLS, max_label_ratio=0.1), max_tokens=80)
+    assert any(chunk.meta.headings == [heading] for chunk in chunks)
