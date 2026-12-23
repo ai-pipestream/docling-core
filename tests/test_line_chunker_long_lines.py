@@ -187,3 +187,40 @@ def test_single_unsplittable_character_exact_error_message():
     with pytest.raises(ValueError) as info:
         chunker.chunk_text(["🙂"])
     assert str(info.value) == "Character '🙂' cannot fit within the token budget of 1"
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "line"),
+    [
+        # A word of more than 100 characters is one unknown token to WordPiece. Cut short, the same word is dozens
+        # of tokens, so the head of these lines has many more tokens than the whole line.
+        pytest.param(20, "id " + "q" * 950 + " " + "0123456789abcdef" * 125 + "\n", id="two-long-words"),
+        pytest.param(512, "a " * 500 + " " * 950 + "zqxv" * 24 + "zqxyz" + " " * 7000, id="word-grows-past-100"),
+    ],
+)
+def test_fitting_line_with_a_denser_head_stays_whole(default_tokenizer, max_tokens, line):
+    """A line that fits the budget is not split, also when its first part alone would not fit."""
+    assert default_tokenizer.count_tokens(line) <= max_tokens
+    chunker = LineBasedTokenChunker(tokenizer=default_tokenizer, max_tokens_override=max_tokens)
+
+    assert chunker.chunk_text([line]) == [line]
+    assert chunker.split_by_token_limit(line, max_tokens) == (line, "")
+
+
+def test_character_that_does_not_fit_beside_the_prefix_is_an_error():
+    """A character that fits alone but not after the prefix raises, and does not repeat the prefix forever."""
+
+    class _CappedTokenizer(OpenAITokenizer):
+        calls: int = 0
+
+        def count_tokens(self, text: str) -> int:
+            self.calls += 1
+            assert self.calls < 1000, "the chunker does not finish"
+            return super().count_tokens(text)
+
+    tokenizer = _CappedTokenizer(tokenizer=tiktoken.get_encoding("cl100k_base"), max_tokens=8192)
+    chunker = LineBasedTokenChunker(tokenizer=tokenizer, max_tokens_override=2, prefix="P")
+    assert tokenizer.count_tokens("🙂") == 2
+
+    with pytest.raises(ValueError, match="cannot fit within the token budget of 2"):
+        chunker.chunk_text(["🙂"])

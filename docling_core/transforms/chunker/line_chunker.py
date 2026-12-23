@@ -21,6 +21,14 @@ from docling_core.transforms.serializer.base import (
 )
 from docling_core.types import DoclingDocument
 
+# How far the token count of a joined text may differ from the sum of its two parts. Joining or cutting a
+# word changes the tokens of that word only, and a WordPiece word has at most 100 tokens: a longer one
+# becomes a single unknown token.
+_SPLICE_TOKENS = 128
+
+# The same at a line end, where a tokenizer starts a new word. Only a run of blank lines can merge here.
+_LINE_JOINT_TOKENS = 8
+
 
 class LineBasedTokenChunker(BaseChunker):
     """Tokenization-aware chunker that preserves line boundaries.
@@ -181,7 +189,7 @@ class LineBasedTokenChunker(BaseChunker):
             # If yes, add prefix as a standalone chunk first to ensure it's visible
             if self.omit_prefix_on_overflow and self.prefix_len > 0 and lines:
                 # If first line would overflow with prefix, add prefix as standalone chunk
-                if not self._fits_within_budget(lines[0], 0, self.max_tokens, prefix=self.prefix):
+                if self.tokenizer.count_tokens(self.prefix + lines[0]) > self.max_tokens:
                     chunks.append(self.prefix)
                     current = ""
                     current_len = 0
@@ -200,51 +208,62 @@ class LineBasedTokenChunker(BaseChunker):
 
         while index < len(lines):
             # Take every whole line that fits into the current chunk in one go.
-            taken, taken_tokens = self._count_fitting_lines(lines, line_ends, index, current, current_len)
+            taken, taken_tokens, next_tokens = self._count_fitting_lines(lines, line_ends, index, current, current_len)
             if taken:
                 current += "".join(lines[index : index + taken])
                 current_len = taken_tokens
                 index += taken
-                continue
+                if index == len(lines):
+                    break
 
             line = lines[index]
             index += 1
             pos = 0
-            # The check above already showed that the whole line does not fit.
-            fits_current: bool | None = False
+            # Fewest tokens that `line[pos:]` can have, or None while it has not been counted.
+            rest_min = next_tokens
+            # At a line end the two counts add up, so a clear excess needs no count of the whole chunk.
+            fits_current: bool | None = None
+            if next_tokens is not None and current_len + next_tokens > self.max_tokens + _LINE_JOINT_TOKENS:
+                fits_current = False
 
             while True:
                 available = self.max_tokens - current_len
 
                 # If the remaining part fits entirely into current chunk → append and stop
+                if rest_min is not None and rest_min > self.max_tokens + _SPLICE_TOKENS:
+                    fits_current = False
                 if fits_current is None:
-                    combined_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=current)
-                    if combined_tokens is not None:
+                    combined_tokens = self.tokenizer.count_tokens(current + line[pos:])
+                    if combined_tokens <= self.max_tokens:
                         current += line[pos:]
                         current_len = combined_tokens
                         break
+                    if rest_min is None:
+                        rest_min = combined_tokens - current_len - _SPLICE_TOKENS
                 fits_current = None
 
                 # Remaining does NOT fit into current chunk.
                 # If it CAN fit into a fresh chunk → flush current and start new one.
                 fresh_prefix = self.prefix if self.prefix_len > 0 else ""
-                fresh_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=fresh_prefix)
-                if fresh_tokens is not None:
-                    if current:
-                        chunks.append(current)
-                    # Only add prefix to new chunks if it fits (prefix_len > 0)
-                    current = fresh_prefix + line[pos:]
-                    current_len = fresh_tokens
-                    break
+                if rest_min is None or rest_min <= self.max_tokens + _SPLICE_TOKENS:
+                    fresh_tokens = self.tokenizer.count_tokens(fresh_prefix + line[pos:])
+                    if fresh_tokens <= self.max_tokens:
+                        if current:
+                            chunks.append(current)
+                        # Only add prefix to new chunks if it fits (prefix_len > 0)
+                        current = fresh_prefix + line[pos:]
+                        current_len = fresh_tokens
+                        break
+                    rest_min = fresh_tokens - (self.prefix_len + _SPLICE_TOKENS if fresh_prefix else 0)
 
                 # Check if omitting prefix would allow the line to fit
                 # (only if line itself is not larger than max_tokens)
                 bare_tokens = (
-                    self._tokens_if_fits(line, pos, self.max_tokens)
-                    if self.omit_prefix_on_overflow and self.prefix_len > 0
+                    self.tokenizer.count_tokens(line[pos:])
+                    if self.omit_prefix_on_overflow and self.prefix_len > 0 and rest_min <= self.max_tokens
                     else None
                 )
-                if bare_tokens is not None:
+                if bare_tokens is not None and bare_tokens <= self.max_tokens:
                     # Warn once when prefix is actually omitted
                     if not self._prefix_omitted_warned:
                         warnings.warn(
@@ -297,20 +316,20 @@ class LineBasedTokenChunker(BaseChunker):
                     take = line[pos:end]
 
                 if not take:
-                    if current:
+                    # Retry in a fresh chunk, unless this one is fresh already.
+                    fresh = self.prefix if self.prefix_len > 0 and not self.omit_prefix_on_overflow else ""
+                    if current != fresh:
                         chunks.append(current)
-                        if self.prefix_len > 0 and not self.omit_prefix_on_overflow:
-                            current = self.prefix
-                            current_len = self.prefix_len
-                        else:
-                            current = ""
-                            current_len = 0
+                        current = fresh
+                        current_len = self.prefix_len if fresh else 0
                         continue
                     raise ValueError(f"Character {line[pos]!r} cannot fit within the token budget of {self.max_tokens}")
 
                 # Add the taken part and advance cursor
                 current += take
                 pos = end
+                # `take` had at most max_tokens, give or take the word that was cut.
+                rest_min -= self.max_tokens + _SPLICE_TOKENS
 
                 # flush the current chunk (full)
                 chunks.append(current)
@@ -350,43 +369,67 @@ class LineBasedTokenChunker(BaseChunker):
         index: int,
         current: str,
         current_len: int,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int | None]:
         """Find how many whole lines from `lines[index:]` fit into `current`.
 
-        Returns `(n, tokens)`, where `tokens` is the token count of `current` plus those `n` lines,
-        or `(0, current_len)` if the first line does not fit. The count grows with the number of
-        lines, so the search guesses `n` from the tokens per character seen so far instead of
-        counting the growing chunk once per line. Every accepted `n` was counted, so the result
-        always fits.
+        Returns `(n, tokens, next_tokens)`. `tokens` is the token count of `current` plus those `n` lines.
+        `next_tokens` is the token count of the line after them on its own when that line looks too large
+        for the chunk, and None when it was not looked at. The caller then counts the next line itself, together
+        with the whole chunk: so it does when `current` ends in the middle of a line.
+
+        A tokenizer starts a new word after a line end, so the counts of separate blocks of lines add up.
+        The search therefore counts each block of new lines on its own, not the growing chunk, and guesses
+        the block size from the tokens per character seen so far. The chosen lines are counted once more
+        together with `current`, so the result always fits.
         """
         budget = self.max_tokens
-        first_tokens = self._tokens_if_fits(lines[index], 0, budget, prefix=current)
-        if first_tokens is None:
-            return 0, current_len
+        if current and not current.endswith(("\n", "\r")):
+            return 0, current_len, None
 
-        fits, fits_tokens = 1, first_tokens
-        max_n = len(lines) - index
-        too_many = max_n + 1  # smallest line count known not to fit
+        # Lines without a line end can join the next line's first word, so the search stops behind one.
         start = line_ends[index] - len(lines[index])
-        probes = 0
+        taken, tokens = 0, current_len
+        limit = len(lines) - index
+        too_many, too_many_tokens = limit + 1, 0  # smallest line count known not to fit, and its new tokens
+        bisect_next = False
 
-        while fits + 1 < too_many:
-            guess = 2 * fits if too_many > max_n else (fits + too_many) // 2
-            gained = fits_tokens - current_len
-            if probes < 4 and gained > 0:
-                # Scale the characters taken so far to the token budget that is left.
-                fit_chars = (line_ends[index + fits - 1] - start) * (budget - current_len) / gained
-                guess = bisect_right(line_ends, start + fit_chars, index, len(lines)) - index
-            guess = max(fits + 1, min(guess, too_many - 1))
-            probes += 1
-
-            tok_count = self.tokenizer.count_tokens(current + "".join(lines[index : index + guess]))
-            if tok_count <= budget:
-                fits, fits_tokens = guess, tok_count
+        while taken < limit and taken + 1 < too_many:
+            taken_end = line_ends[index + taken - 1] if taken else start
+            if too_many <= limit:
+                guess = (taken + too_many) // 2
+                if not bisect_next:
+                    block_chars = line_ends[index + too_many - 1] - taken_end
+                    fit_chars = block_chars * (budget - tokens) / too_many_tokens
+                    guess = bisect_right(line_ends, taken_end + fit_chars, index, len(lines)) - index
+                bisect_next = not bisect_next
             else:
-                too_many = guess
+                guess = 4 * (taken + 1)
+                if tokens > 0:
+                    fit_chars = (len(current) + taken_end - start) * (budget - tokens) / tokens
+                    guess = min(guess, bisect_right(line_ends, taken_end + fit_chars, index, len(lines)) - index)
+            guess = max(taken + 1, min(guess, too_many - 1))
+            joint = next((n for n in range(taken + 1, guess) if not lines[index + n - 1].endswith(("\n", "\r"))), None)
+            if joint is not None:
+                guess = limit = joint
+                too_many, too_many_tokens = limit + 1, 0
 
-        return fits, fits_tokens
+            block_tokens = self.tokenizer.count_tokens("".join(lines[index + taken : index + guess]))
+            if tokens + block_tokens <= budget:
+                taken, tokens = guess, tokens + block_tokens
+                too_many_tokens -= block_tokens
+            else:
+                too_many, too_many_tokens = guess, block_tokens
+
+        next_tokens = too_many_tokens if too_many <= limit else None
+        if not taken:
+            return 0, current_len, next_tokens
+
+        if current or taken > 1:
+            tokens = self.tokenizer.count_tokens(current + "".join(lines[index : index + taken]))
+            if tokens > budget:
+                # This tokenizer's counts do not add up at a line end.
+                return 0, current_len, None
+        return taken, tokens, next_tokens
 
     def split_by_token_limit(
         self,
@@ -408,32 +451,14 @@ class LineBasedTokenChunker(BaseChunker):
         Returns:
            (head, tail) where `head` contains at most `token_limit` tokens, `tail` is the remaining suffix. If `token_limit <= 0`, returns ("", text).
         """
+        if token_limit > 0 and self.tokenizer.count_tokens(text) <= token_limit:
+            return text, ""
         return self._split_by_token_limit(
             text,
             token_limit=token_limit,
             prefer_word_boundary=prefer_word_boundary,
             prefix="",
         )
-
-    def _fits_within_budget(self, text: str, start: int, budget: int, prefix: str = "") -> bool:
-        """Check whether `prefix + text[start:]` fits in `budget` without tokenizing multi-MB tails."""
-        return self._tokens_if_fits(text, start, budget, prefix=prefix) is not None
-
-    def _tokens_if_fits(self, text: str, start: int, budget: int, prefix: str = "") -> int | None:
-        """Return the token count of `prefix + text[start:]` if it fits in `budget`, else None."""
-        if len(text) - start <= max(2048, budget * 16):
-            tok_count = self.tokenizer.count_tokens(prefix + text[start:])
-            return tok_count if tok_count <= budget else None
-
-        step = max(1024, budget * 4)
-        while start + step < len(text):
-            # +2 margin guards against non-monotonic BPE merges across a single splice
-            if self.tokenizer.count_tokens(prefix + text[start : start + step]) > budget + 2:
-                return None
-            step *= 2
-
-        tok_count = self.tokenizer.count_tokens(prefix + text[start:])
-        return tok_count if tok_count <= budget else None
 
     def _find_split_end(
         self,

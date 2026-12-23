@@ -158,3 +158,43 @@ def test_long_line_work_grows_linearly(tokenizer_name, request):
     # times the input at these two lengths.
     assert work_per_char[0] <= 30
     assert work_per_char[1] <= 1.15 * work_per_char[0]
+
+
+def test_lines_without_line_ends_match_line_by_line_packing(wordpiece):
+    """Without a line end the next line joins the last word, so the count can drop when a line is added."""
+    lines = [" " * 1000 + "zqxv" * 22 + "zq", "xyzxyzxyz", "zq"]
+    assert wordpiece.count_tokens(lines[0]) <= 95 < wordpiece.count_tokens("".join(lines[:2]))
+    assert wordpiece.count_tokens("".join(lines)) == 1
+    chunker = LineBasedTokenChunker(tokenizer=wordpiece, max_tokens_override=95)
+
+    chunks = chunker.chunk_text(lines)
+
+    assert chunks == _greedy_reference(wordpiece, lines, 95, "")
+    assert len(chunks) == 2
+
+
+@pytest.mark.parametrize("tokenizer_name", ["wordpiece", "bpe"])
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param([_row(i, cells=20) for i in range(200)], id="few-lines-per-chunk"),
+        pytest.param(
+            [_row(i) if i % 2 else "|" + (" " * 30 + "|") * 6 + "\n" for i in range(600)], id="dense-and-padded"
+        ),
+        pytest.param(
+            ["0123456789abcdef" * 20 + "\n" if i % 18 == 0 else _row(i) for i in range(600)], id="hex-and-rows"
+        ),
+    ],
+)
+def test_no_more_work_than_counting_line_by_line(tokenizer_name, lines, request):
+    """Lines of mixed density, or few lines per chunk, must not cost more than one count per line."""
+    counting = CountingTokenizer(inner=request.getfixturevalue(tokenizer_name))
+    expected = _greedy_reference(counting, lines, 512, "")
+    line_by_line = counting.chars
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=512)
+
+    counting.reset()
+    chunks = chunker.chunk_text(lines)
+
+    assert chunks == expected
+    assert counting.chars <= line_by_line
