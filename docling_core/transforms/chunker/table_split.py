@@ -779,7 +779,7 @@ class TableSplitter:
             try:
                 if cell.strip():
                     self._cut(cell, write, slices_of, cols=cols, labels=use_labels)
-                elif use_labels or own_key:
+                else:
                     self._write_blank(write, slices_of(0, len(cell)), cols, labels=use_labels)
             except NoRoomError:
                 if not use_labels and not use_key:
