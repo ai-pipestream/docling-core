@@ -134,3 +134,27 @@ def test_lines_without_tokens_are_batched(wordpiece):
     assert all(wordpiece.count_tokens(chunk) <= 16 for chunk in chunks)
     assert chunks == _greedy_reference(wordpiece, lines, 16, "")
     assert counting.calls < len(lines)
+
+
+@pytest.mark.parametrize("tokenizer_name", ["wordpiece", "bpe"])
+def test_long_line_work_grows_linearly(tokenizer_name, request):
+    """Doubling the length of one long line must double the tokenizer work, not quadruple it."""
+    tokenizer = request.getfixturevalue(tokenizer_name)
+    counting = CountingTokenizer(inner=tokenizer)
+    prefix = "H: "
+    chunker = LineBasedTokenChunker(tokenizer=counting, max_tokens_override=512, prefix=prefix)
+
+    work_per_char = []
+    for words in (20_000, 40_000):
+        line = "word " * words
+        counting.reset()
+        chunks = chunker.chunk_text([line])
+        work_per_char.append(counting.chars / len(line))
+
+        assert "".join(chunk.removeprefix(prefix) for chunk in chunks) == line
+        assert all(tokenizer.count_tokens(chunk) <= 512 for chunk in chunks)
+
+    # Searching the whole rest of the line for each chunk costs about 94 and 173
+    # times the input at these two lengths.
+    assert work_per_char[0] <= 30
+    assert work_per_char[1] <= 1.15 * work_per_char[0]
