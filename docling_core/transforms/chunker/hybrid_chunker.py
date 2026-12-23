@@ -6,6 +6,7 @@ from functools import cached_property
 from typing import Any, Optional, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from typing_extensions import Self
 
 from docling_core.transforms.chunker import (
     BaseChunk,
@@ -19,11 +20,19 @@ from docling_core.transforms.chunker.hierarchical_chunker import (
     ChunkingSerializerProvider,
 )
 from docling_core.transforms.chunker.line_chunker import LineBasedTokenChunker
+from docling_core.transforms.chunker.table_split import (
+    LineTableLayout,
+    NoRoomError,
+    TableSplitOptions,
+    TableSplitStrategy,
+    TableSplitter,
+)
 from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
 from docling_core.transforms.serializer.base import (
     BaseDocSerializer,
     BaseSerializerProvider,
 )
+from docling_core.transforms.serializer.common import DocSerializer
 from docling_core.transforms.serializer.markdown import MARKDOWN_SEPARATOR_ROW_RE
 from docling_core.types.doc import DoclingDocument, SectionHeaderItem, TableItem, TitleItem
 
@@ -67,6 +76,11 @@ class HybridChunker(BaseChunker):
         always_emit_headings: Whether to emit headings even for empty sections
         omit_header_on_overflow: Only used when repeat_table_header is True. When True,
             omit table headers for rows that would overflow with them.
+        table_split: How to split tables that are larger than a chunk, see `TableSplitOptions`.
+            If not set, tables are split as before this option was added, as described in
+            `segment`. If set, the parts are written in the format of the table serializer,
+            Markdown without padding and alignment marks, and `DocMeta.table_slices` tells
+            which rows and columns each chunk holds.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -75,6 +89,7 @@ class HybridChunker(BaseChunker):
     repeat_table_header: bool = True
     merge_peers: bool = True
     omit_header_on_overflow: bool = False
+    table_split: TableSplitOptions | None = None
 
     serializer_provider: BaseSerializerProvider = ChunkingSerializerProvider()
     always_emit_headings: bool = False
@@ -118,6 +133,15 @@ class HybridChunker(BaseChunker):
                         kwargs["max_tokens"] = max_tokens
                     data["tokenizer"] = HuggingFaceTokenizer(**kwargs)
         return data
+
+    @model_validator(mode="after")
+    def _check_table_split(self) -> Self:
+        if self.table_split is not None and self.omit_header_on_overflow:
+            raise ValueError(
+                "omit_header_on_overflow has no effect together with table_split. "
+                "Use TableSplitStrategy.ROWS to leave out the header for rows that do not fit with it."
+            )
+        return self
 
     @property
     def max_tokens(self) -> int:
@@ -308,6 +332,18 @@ class HybridChunker(BaseChunker):
         if lengths.total_len <= self.max_tokens:
             return [DocChunk(**doc_chunk.export_json_dict())]
 
+        if (
+            self.table_split is not None
+            and len(doc_chunk.meta.doc_items) == 1
+            and isinstance(table := doc_chunk.meta.doc_items[0], TableItem)
+        ):
+            if isinstance(doc_serializer, DocSerializer):
+                return self._split_table(doc_chunk, table, doc_serializer, self.table_split)
+            warnings.warn(
+                f"table_split is ignored for table {table.self_ref}, because {type(doc_serializer).__name__} "
+                "is not a DocSerializer."
+            )
+
         available_length = self.max_tokens - lengths.other_len
 
         while available_length > 0:
@@ -332,6 +368,75 @@ class HybridChunker(BaseChunker):
         # Headings and captions are already absent; return segmented chunks directly.
         segments = self.segment(doc_chunk, self.max_tokens, doc_serializer)
         return [DocChunk(text=s, meta=doc_chunk.meta) for s in segments]
+
+    def _split_table(
+        self, doc_chunk: DocChunk, table: TableItem, doc_serializer: DocSerializer, options: TableSplitOptions
+    ) -> list[DocChunk]:
+        """Split a table that is larger than a chunk as set in `table_split`.
+
+        Args:
+            doc_chunk: A chunk with the whole table and nothing else.
+            table: The table.
+            doc_serializer: The serializer that wrote the text of the chunk.
+            options: How to split the table.
+
+        Returns:
+            Chunks that respect `max_tokens` with their context, in the order of the table.
+
+        Raises:
+            ValueError: If a single character does not fit in `max_tokens`.
+        """
+        table_serializer = doc_serializer.table_serializer
+        layout = table_serializer.get_table_layout(
+            table_text=doc_chunk.text,
+            item=table,
+            doc_serializer=doc_serializer,
+            doc=doc_serializer.doc,
+            **doc_serializer.params.model_dump(),
+        )
+        if layout is None:
+            layout = LineTableLayout.from_text(table_text=doc_chunk.text, table_serializer=table_serializer)
+            if options.strategy in (TableSplitStrategy.CELLS, TableSplitStrategy.COLUMNS):
+                warnings.warn(
+                    f"{type(table_serializer).__name__} does not tell the cells of table {table.self_ref}, so rows "
+                    f"that do not fit in a chunk are cut anywhere instead of using {options.strategy}. "
+                    "See BaseTableSerializer.get_table_layout()."
+                )
+
+        def split(meta: DocMeta) -> list[DocChunk]:
+            pieces = TableSplitter(
+                layout=layout,
+                options=options,
+                repeat_header=self.repeat_table_header,
+                count=lambda text: self._count_chunk_tokens(DocChunk(text=text, meta=meta)),
+                count_bare=lambda text: self.tokenizer.count_tokens(text=text),
+                budget=self.max_tokens,
+                table_ref=table.self_ref,
+            ).split()
+            return [
+                DocChunk(
+                    text=piece.text,
+                    meta=meta.model_copy(update={"table_slices": piece.table_slices or None}),
+                )
+                for piece in pieces
+            ]
+
+        meta = doc_chunk.meta
+        if meta.headings is not None:
+            context_len = self._count_chunk_tokens(DocChunk(text="", meta=meta))
+            if context_len <= options.max_label_ratio * self.max_tokens:
+                try:
+                    return split(meta)
+                except NoRoomError:
+                    reason = "which does not leave enough room for the table"
+            else:
+                reason = f"which is more than max_label_ratio={options.max_label_ratio} allows"
+            warnings.warn(
+                f"The headings of table {table.self_ref} take {context_len} of {self.max_tokens} tokens, "
+                f"{reason}, so the chunks of this table will not have them."
+            )
+            meta = meta.model_copy(update={"headings": None})
+        return split(meta)
 
     def segment(self, doc_chunk: DocChunk, available_length: int, doc_serializer: BaseDocSerializer) -> list[str]:
         """Split a single doc chunk into a list of text segments.
@@ -449,6 +554,7 @@ class HybridChunker(BaseChunker):
         def build_candidate(window_start: int, window_end: int) -> DocChunk:
             """Build a merged chunk from the window (window_end is inclusive)."""
             doc_items = [it for chk in chunks[window_start : window_end + 1] for it in chk.meta.doc_items]
+            table_slices = [sl for chk in chunks[window_start : window_end + 1] for sl in chk.meta.table_slices or []]
             return DocChunk(
                 # TODO: merging should ideally be done by the serializer:
                 text=self.delim.join([chk.text for chk in chunks[window_start : window_end + 1]]),
@@ -456,6 +562,7 @@ class HybridChunker(BaseChunker):
                     doc_items=doc_items,
                     headings=chunks[window_start].meta.headings,
                     origin=chunks[window_end].meta.origin,
+                    table_slices=table_slices or None,
                 ),
             )
 

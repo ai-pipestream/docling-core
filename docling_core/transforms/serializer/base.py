@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path, PurePath
-from typing import Any, Optional, Union
+from typing import Any, ClassVar, Optional, Union
 
 from pydantic import AnyUrl, BaseModel
 from typing_extensions import deprecated
@@ -63,6 +63,55 @@ class BaseTextSerializer(ABC):
         ...
 
 
+class TableLayout(BaseModel, ABC):
+    """A serialized table taken apart into cells.
+
+    A chunker uses it to split a table that is too large without breaking the
+    output format: it picks rows and columns and calls :meth:`render` to get
+    each part back as text. ``preamble``, the rendered table and ``postamble``
+    together hold the same content as the serialized table.
+
+    Attributes:
+        preamble: The text before the table, such as a caption.
+        postamble: The text after the table, such as footnotes.
+        header: One label per column, or None if the serialized table has no
+            header. An empty label means that the text does not show one.
+        rows: The body rows, each with one text per column.
+        first_row: The index of ``rows[0]`` in ``TableItem.data.grid``. The other
+            rows have to follow in the order of the grid.
+        header_first_row: The index of the first row in the grid that ``header``
+            is from. It is equal to ``first_row`` if the header is not in the grid.
+        key_cols: How many leading columns name the row.
+        inline_labels: Whether the format writes the column and row label next
+            to each value. If False, the header is a separate line.
+    """
+
+    inline_labels: ClassVar[bool] = False
+
+    preamble: str = ""
+    postamble: str = ""
+    header: list[str] | None = None
+    rows: list[list[str]]
+    first_row: int = 0
+    header_first_row: int = 0
+    key_cols: int = 0
+
+    @abstractmethod
+    def render(self, *, header: list[str] | None, rows: list[list[str]], has_key: bool) -> str:
+        """Write some rows and columns of the table as text.
+
+        Args:
+            header: The labels of the columns in ``rows``, or None to leave them out.
+            rows: The rows to write. Each has the same columns, in table order.
+            has_key: Whether the first ``key_cols`` columns of ``rows`` are the
+                key columns.
+
+        Returns:
+            The text, in the format of the table serializer.
+        """
+        ...
+
+
 class BaseTableSerializer(ABC):
     """Base class for table item serializers."""
 
@@ -106,6 +155,35 @@ class BaseTableSerializer(ABC):
         header_lines: list[str] = []
         body_lines = [line for line in table_text.split("\n") if line.strip()]
         return header_lines, body_lines
+
+    def get_table_layout(
+        self,
+        *,
+        table_text: str,
+        item: TableItem,
+        doc_serializer: "BaseDocSerializer",
+        doc: DoclingDocument,
+        **kwargs: Any,
+    ) -> TableLayout | None:
+        """Take a serialized table apart into cells.
+
+        Implement this to let a chunker split tables of this format between
+        cells. The implementation must account for all of ``table_text``, and
+        return None when it cannot, for example because a subclass changed
+        the output of :meth:`serialize`. A subclass that changes the order of
+        the rows or columns has to override this too.
+
+        Args:
+            table_text: The text that this serializer wrote for ``item``.
+            item: The table.
+            doc_serializer: The document serializer that wrote the text.
+            doc: The document that holds the table.
+
+        Returns:
+            The layout, or None if the text can only be split as lines. The
+            default implementation returns None.
+        """
+        return None
 
 
 class BasePictureSerializer(ABC):

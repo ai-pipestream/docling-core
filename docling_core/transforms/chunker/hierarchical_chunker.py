@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from typing import Annotated, Any, Optional, Union
+from typing import Annotated, Any, ClassVar, Optional, Union
 
 import pandas as pd
 from pydantic import ConfigDict, Field
@@ -20,6 +20,7 @@ from docling_core.transforms.serializer.base import (
     BaseSerializerProvider,
     BaseTableSerializer,
     SerializationResult,
+    TableLayout,
 )
 from docling_core.transforms.serializer.common import DocSerializer, create_ser_result, get_inline_content_group
 from docling_core.transforms.serializer.markdown import (
@@ -65,8 +66,75 @@ def _get_heading_content(heading: TitleItem | SectionHeaderItem, doc: DoclingDoc
     return None
 
 
+class TripletTableLayout(TableLayout):
+    """The cells of a table that is written as ``row, column = value`` triplets."""
+
+    inline_labels: ClassVar[bool] = True
+
+    @override
+    def render(self, *, header: list[str] | None, rows: list[list[str]], has_key: bool) -> str:
+        """Write some rows and columns as triplets, leaving out the labels that are not given."""
+        parts: list[str] = []
+        for row in rows:
+            texts = [cell.strip() for cell in row]
+            if has_key and len(texts) == 1:
+                parts.append(texts[0])
+                continue
+            for idx in range(1 if has_key else 0, len(texts)):
+                # With both labels, an empty one is written too, as in TripletTableSerializer.
+                labels = [texts[0]] if has_key else []
+                if header is not None and (has_key or header[idx]):
+                    labels.append(header[idx])
+                parts.append(f"{', '.join(labels)} = {texts[idx]}" if labels else texts[idx])
+        return ". ".join(parts)
+
+
 class TripletTableSerializer(BaseTableSerializer):
     """Triplet-based table item serializer."""
+
+    @override
+    def get_table_layout(
+        self,
+        *,
+        table_text: str,
+        item: TableItem,
+        doc_serializer: BaseDocSerializer,
+        doc: DoclingDocument,
+        **kwargs: Any,
+    ) -> TableLayout | None:
+        """Get the labels and values behind the serialized triplets.
+
+        Returns:
+            The layout, or None if its triplets are not found in ``table_text``.
+            This is the case for tables with no body row.
+        """
+        table_df = item._export_to_dataframe_with_options(doc, doc_serializer=doc_serializer, **kwargs)
+        if table_df.shape[0] == 0 or table_df.shape[1] == 0:
+            return None
+        rows = [[str(value).strip() for value in row] for row in table_df.itertuples(index=False, name=None)]
+        first_row = item.data.num_rows - len(rows)
+        if len(rows[0]) > 1:
+            # The label of the first column is not part of the triplets.
+            header = ["", *(str(label).strip() for label in list(table_df.columns)[1:])]
+            layout = TripletTableLayout(header=header, rows=rows, first_row=first_row, key_cols=1)
+        elif len(rows) > 1:
+            # A single column is written with its first body row as the label.
+            layout = TripletTableLayout(
+                header=rows[0], rows=rows[1:], first_row=first_row + 1, header_first_row=first_row
+            )
+        else:
+            layout = TripletTableLayout(rows=rows, first_row=first_row)
+
+        triplets = layout.render(header=layout.header, rows=layout.rows, has_key=layout.key_cols > 0)
+        # They are on a line of their own. A short table could also be found within its caption.
+        start = f"\n{table_text}\n".find(f"\n{triplets}\n")
+        if start < 0 and table_text.count(triplets) == 1:
+            start = table_text.find(triplets)  # a subclass added something on the same line
+        if not triplets or start < 0:
+            return None
+        layout.preamble = table_text[:start]
+        layout.postamble = table_text[start + len(triplets) :]
+        return layout
 
     @staticmethod
     def _flatten_table_text(table_df: pd.DataFrame) -> str:

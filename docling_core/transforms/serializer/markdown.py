@@ -26,6 +26,7 @@ from docling_core.transforms.serializer.base import (
     BaseTableSerializer,
     BaseTextSerializer,
     SerializationResult,
+    TableLayout,
 )
 from docling_core.transforms.serializer.common import (
     CommonParams,
@@ -785,6 +786,57 @@ def _flatten_header_rows(header_rows: list[list[str]], num_cols: int) -> list[st
     return flattened
 
 
+def _split_markdown_row(line: str) -> list[str]:
+    """Split a Markdown table row into its cell texts, without the padding.
+
+    A ``|`` after an odd number of backslashes is escaped and stays in the cell.
+    """
+    line = line.strip().removeprefix("|")
+    if "\\" not in line:
+        return [cell.strip() for cell in line.removesuffix("|").split("|")]
+    cells: list[str] = []
+    start = backslashes = 0
+    for idx, char in enumerate(line):
+        if char == "|" and backslashes % 2 == 0:
+            cells.append(line[start:idx].strip())
+            start = idx + 1
+        backslashes = backslashes + 1 if char == "\\" else 0
+    if start < len(line):
+        cells.append(line[start:].strip())
+    return cells
+
+
+def _count_key_cols(item: TableItem, first_row: int) -> int:
+    """Count the leading columns that name the rows of a table.
+
+    These are the leading columns in which a cell marked ``row_header`` starts.
+    The rest of a cell that spans several columns does not count, because it is
+    often the title of a group of rows. If there are none, the first column is
+    taken as the row name. At least one column is left for the values.
+    """
+    num_cols = item.data.num_cols
+    marked = {
+        cell.start_col_offset_idx
+        for cell in item.data.table_cells
+        if cell.row_header and cell.end_row_offset_idx > first_row
+    }
+    key_cols = next((col for col in range(num_cols) if col not in marked), num_cols)
+    if key_cols == num_cols:
+        # Every column is marked, so the marks do not tell the name from the values.
+        key_cols = 1
+    return min(max(key_cols, 1), max(num_cols - 1, 0))
+
+
+class MarkdownTableLayout(TableLayout):
+    """The cells of a Markdown table."""
+
+    @override
+    def render(self, *, header: list[str] | None, rows: list[list[str]], has_key: bool) -> str:
+        """Write some rows and columns as a Markdown table, or as bare rows if there is no header."""
+        lines = [] if header is None else [header, ["-"] * len(header)]
+        return "".join("| " + " | ".join(cell.strip() for cell in cells) + " |\n" for cells in [*lines, *rows])
+
+
 class MarkdownTableSerializer(BaseTableSerializer):
     """Markdown-specific table item serializer.
 
@@ -830,6 +882,53 @@ class MarkdownTableSerializer(BaseTableSerializer):
         header_lines = all_lines[sep_idx - 1 : sep_idx + 1]
         body_lines = all_lines[sep_idx + 1 :]
         return header_lines, body_lines
+
+    @override
+    def get_table_layout(
+        self,
+        *,
+        table_text: str,
+        item: TableItem,
+        doc_serializer: BaseDocSerializer,
+        doc: DoclingDocument,
+        **kwargs: Any,
+    ) -> TableLayout | None:
+        """Read the cells back from the serialized Markdown table.
+
+        The text is parsed, instead of the cells being serialized again, so that
+        what a subclass or a document serializer changed in the cells is kept.
+        Only the padding and the alignment marks are not. The table ends at the
+        first line that is not a row, so a footnote is never taken for one.
+
+        The order of the rows is not checked, so a subclass that changes it has
+        to override this method.
+
+        Returns:
+            The layout, or None if the text does not hold a well-formed table
+            with as many body rows as ``item``.
+        """
+        # Not splitlines(): a cell can hold characters such as U+2028.
+        lines = table_text.split("\n")
+        first_row = _count_header_rows(item)
+        num_rows = item.data.num_rows - first_row
+        for sep_idx in range(1, len(lines)):
+            if not (lines[sep_idx - 1].startswith("|") and MARKDOWN_SEPARATOR_ROW_RE.match(lines[sep_idx])):
+                continue
+            header = _split_markdown_row(lines[sep_idx - 1])
+            end = sep_idx + 1
+            while end < len(lines) and lines[end].startswith("|"):
+                end += 1
+            rows = [_split_markdown_row(line) for line in lines[sep_idx + 1 : end]]
+            if len(rows) == num_rows and all(len(row) == len(header) == item.data.num_cols for row in rows):
+                return MarkdownTableLayout(
+                    preamble="".join(f"{line}\n" for line in lines[: sep_idx - 1]),
+                    postamble="\n".join(lines[end:]),
+                    header=header,
+                    rows=rows,
+                    first_row=first_row,
+                    key_cols=_count_key_cols(item, first_row),
+                )
+        return None
 
     @staticmethod
     def _compact_table(table_text: str) -> str:

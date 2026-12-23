@@ -98,6 +98,7 @@ class TreeChunkExpander(BaseChunkExpander):
 
         meta = deepcopy(chunk.meta)
         meta.doc_items = all_doc_items
+        meta.table_slices = None  # tables are complete now
         return DocChunk(
             text=content,
             meta=meta,
@@ -160,6 +161,7 @@ class PageChunkExpander(BaseChunkExpander):
         # Update metadata
         meta = deepcopy(chunk.meta)
         meta.doc_items = expanded_doc_items
+        meta.table_slices = None  # tables are complete now
         return DocChunk(
             text=ser_res.text,
             meta=meta,
