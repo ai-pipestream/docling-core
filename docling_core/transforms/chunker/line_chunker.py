@@ -199,9 +199,10 @@ class LineBasedTokenChunker(BaseChunker):
                 available = self.max_tokens - current_len
 
                 # If the remaining part fits entirely into current chunk → append and stop
-                if self._fits_within_budget(line, pos, self.max_tokens, prefix=current):
+                combined_tokens = self._tokens_if_fits(line, pos, self.max_tokens, prefix=current)
+                if combined_tokens is not None:
                     current += line[pos:]
-                    current_len = self.tokenizer.count_tokens(current)
+                    current_len = combined_tokens
                     break
 
                 # Remaining does NOT fit into current chunk.
@@ -351,17 +352,23 @@ class LineBasedTokenChunker(BaseChunker):
 
     def _fits_within_budget(self, text: str, start: int, budget: int, prefix: str = "") -> bool:
         """Check whether `prefix + text[start:]` fits in `budget` without tokenizing multi-MB tails."""
+        return self._tokens_if_fits(text, start, budget, prefix=prefix) is not None
+
+    def _tokens_if_fits(self, text: str, start: int, budget: int, prefix: str = "") -> int | None:
+        """Return the token count of `prefix + text[start:]` if it fits in `budget`, else None."""
         if len(text) - start <= max(2048, budget * 16):
-            return self.tokenizer.count_tokens(prefix + text[start:]) <= budget
+            tok_count = self.tokenizer.count_tokens(prefix + text[start:])
+            return tok_count if tok_count <= budget else None
 
         step = max(1024, budget * 4)
         while start + step < len(text):
             # +2 margin guards against non-monotonic BPE merges across a single splice
             if self.tokenizer.count_tokens(prefix + text[start : start + step]) > budget + 2:
-                return False
+                return None
             step *= 2
 
-        return self.tokenizer.count_tokens(prefix + text[start:]) <= budget
+        tok_count = self.tokenizer.count_tokens(prefix + text[start:])
+        return tok_count if tok_count <= budget else None
 
     def _find_split_end(
         self,
